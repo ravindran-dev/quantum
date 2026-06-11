@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const Database = require('better-sqlite3');
+const http = require('http');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -17,6 +18,9 @@ app.use(bodyParser.json());
 // Initialize SQLite database
 const dbPath = path.join(__dirname, 'quantum_compiler.db');
 const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('synchronous = normal');
+db.pragma('temp_store = memory');
 
 // Create tables if they don't exist
 db.exec(`
@@ -56,10 +60,19 @@ db.exec(`
     UNIQUE(email, filename)
   );
 
+  CREATE TABLE IF NOT EXISTS run_cache (
+    key TEXT PRIMARY KEY,
+    success INTEGER NOT NULL,
+    output TEXT NOT NULL,
+    error TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
   CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
   CREATE INDEX IF NOT EXISTS idx_user_code ON user_code(email, language);
   CREATE INDEX IF NOT EXISTS idx_history_email ON code_history(email, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_project_files_email ON project_files(email, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_run_cache_created ON run_cache(created_at);
 `);
 
 // Create temp directory for code execution
@@ -180,6 +193,69 @@ function runProcess(command, args, options = {}) {
   });
 }
 
+// Precompile C++ headers to reduce compilation latency from 15s to <500ms
+async function precompileHeaders() {
+  if (!CPP_COMPILER) return;
+  const bitsDir = path.join(cppCacheDir, 'bits');
+  const headerFile = path.join(bitsDir, 'stdc++.h');
+  const gchFile = path.join(bitsDir, 'stdc++.h.gch');
+
+  if (!fs.existsSync(bitsDir)) {
+    fs.mkdirSync(bitsDir, { recursive: true });
+  }
+
+  // Create minimal standard library header
+  if (!fs.existsSync(headerFile)) {
+    const stdcContent = `#ifndef STDCXX_H
+#define STDCXX_H
+#include <iostream>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <map>
+#include <set>
+#include <queue>
+#include <stack>
+#include <cmath>
+#include <cstring>
+#include <sstream>
+#include <iomanip>
+#include <numeric>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <chrono>
+#include <random>
+#include <limits>
+#include <iterator>
+#include <fstream>
+#include <deque>
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
+#endif`;
+    fs.writeFileSync(headerFile, stdcContent);
+  }
+
+  if (!fs.existsSync(gchFile)) {
+    console.log('Precompiling C++ stdc++.h header...');
+    const result = await runProcess(CPP_COMPILER, [
+      '-std=c++17', '-pipe', '-w', '-O0',
+      '-x', 'c++-header', headerFile,
+      '-o', gchFile
+    ], { timeoutMs: 60000 });
+
+    if (result.code === 0) {
+      console.log('C++ precompiled headers generated.');
+    } else {
+      console.error('Failed to precompile C++ headers:', result.stderr);
+    }
+  }
+}
+
+// Call precompilation in background on startup
+setTimeout(precompileHeaders, 1000);
+
 // Helper function to hash password
 function hashPassword(password) {
   return crypto.createHash('sha256').update(password).digest('hex');
@@ -265,6 +341,13 @@ setInterval(() => {
         // Ignore cache cleanup errors.
       }
     }
+  }
+
+  // Also evict run_cache database entries older than 1 hour
+  try {
+    db.prepare("DELETE FROM run_cache WHERE created_at < datetime('now', '-1 hour')").run();
+  } catch (err) {
+    // Ignore run_cache cleanup errors.
   }
 }, 5 * 60 * 1000);
 
@@ -452,6 +535,22 @@ app.post('/api/compile', async (req, res) => {
   }
 
   try {
+    // Query cache to minimize latency
+    const cacheKey = shortHash(`${language.toLowerCase()}:${code}:${input || ''}`);
+    try {
+      const cached = db.prepare('SELECT * FROM run_cache WHERE key = ?').get(cacheKey);
+      if (cached) {
+        return res.json({
+          success: !!cached.success,
+          output: cached.output,
+          error: cached.error || undefined,
+          cached: true
+        });
+      }
+    } catch (cacheErr) {
+      console.error('Cache query error:', cacheErr);
+    }
+
     let result;
     switch (language.toLowerCase()) {
       case 'cpp':
@@ -466,6 +565,15 @@ app.post('/api/compile', async (req, res) => {
       default:
         return res.status(400).json({ error: 'Unsupported language' });
     }
+
+    // Save outputs to run_cache
+    try {
+      db.prepare('INSERT OR REPLACE INTO run_cache (key, success, output, error) VALUES (?, ?, ?, ?)')
+        .run(cacheKey, result.success ? 1 : 0, result.output || '', result.error || null);
+    } catch (cacheErr) {
+      console.error('Cache save error:', cacheErr);
+    }
+
     res.json(result);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -488,7 +596,7 @@ async function compileCpp(code, input) {
 
   if (!fs.existsSync(outputFile)) {
     fs.writeFileSync(sourceFile, code);
-    const compileResult = await runProcess(CPP_COMPILER, [sourceFile, '-std=c++17', '-O0', '-o', outputFile], {
+    const compileResult = await runProcess(CPP_COMPILER, [sourceFile, '-std=c++17', '-pipe', '-w', '-O0', `-I${cppCacheDir}`, '-o', outputFile], {
       timeoutMs: 30000
     });
 
@@ -664,6 +772,252 @@ app.get('/api/health', (req, res) => {
       java: 'javac/java'
     }
   });
+});
+
+// Helper for Ollama requests using native http module (prevents undici HeadersTimeoutError on slow local model loads)
+function postOllama(url, body) {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(url);
+    const options = {
+      hostname: parsedUrl.hostname,
+      port: parsedUrl.port,
+      path: parsedUrl.pathname,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      timeout: 300000 // 5 minutes timeout to allow Ollama to load model
+    };
+
+    const req = http.request(options, (res) => {
+      let data = '';
+      res.on('data', (chunk) => {
+        data += chunk;
+      });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(data);
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            json: async () => parsed
+          });
+        } catch (e) {
+          reject(new Error('Invalid JSON response from Ollama'));
+        }
+      });
+    });
+
+    req.on('error', (err) => {
+      reject(err);
+    });
+
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Ollama request timed out (model loading took too long)'));
+    });
+
+    req.write(JSON.stringify(body));
+    req.end();
+  });
+}
+
+// Detect available Ollama model dynamically, falling back to installed Qwen models
+async function getAvailableOllamaModel() {
+  const defaultModel = 'qwen2.5:latest';
+  return new Promise((resolve) => {
+    const req = http.get('http://127.0.0.1:11434/api/tags', (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(data);
+          const models = parsed.models || [];
+          const modelNames = models.map(m => m.name);
+
+          if (modelNames.includes('qwen3.5:latest')) {
+            resolve('qwen3.5:latest');
+          } else if (modelNames.includes('qwen2.5-coder:latest')) {
+            resolve('qwen2.5-coder:latest');
+          } else if (modelNames.includes('qwen2.5:latest')) {
+            resolve('qwen2.5:latest');
+          } else {
+            const qwenModel = modelNames.find(name => name.toLowerCase().includes('qwen'));
+            if (qwenModel) {
+              resolve(qwenModel);
+            } else if (modelNames.length > 0) {
+              resolve(modelNames[0]);
+            } else {
+              resolve(defaultModel);
+            }
+          }
+        } catch (e) {
+          resolve(defaultModel);
+        }
+      });
+    });
+    req.on('error', () => {
+      resolve(defaultModel);
+    });
+    req.setTimeout(2000, () => {
+      req.destroy();
+      resolve(defaultModel);
+    });
+  });
+}
+
+// Robust query wrapper that automatically retries with lighter models if the primary model hits OOM (500)
+async function queryOllamaWithFallback(url, payload) {
+  let modelNames = [];
+  try {
+    const tagsResponse = await new Promise((resolve, reject) => {
+      const tagReq = http.get('http://127.0.0.1:11434/api/tags', (res) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => {
+          try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+        });
+      });
+      tagReq.on('error', reject);
+      tagReq.setTimeout(2000, () => { tagReq.destroy(); reject(new Error('Tags timeout')); });
+    });
+    modelNames = (tagsResponse.models || []).map(m => m.name);
+  } catch (err) {
+    console.warn('Could not fetch Ollama models list for fallback:', err.message);
+  }
+
+  const candidates = [payload.model];
+  const fallbacks = ['deepseek-coder-lite:latest', 'gemma2:2b', 'qwen2.5-coder:latest', 'qwen2.5:latest'];
+  for (const f of fallbacks) {
+    if (modelNames.includes(f) && !candidates.includes(f)) {
+      candidates.push(f);
+    }
+  }
+  for (const m of modelNames) {
+    if (!candidates.includes(m)) {
+      candidates.push(m);
+    }
+  }
+
+  let lastError = null;
+  for (const model of candidates) {
+    try {
+      const response = await postOllama(url, { ...payload, model });
+      if (response.ok) {
+        return response;
+      }
+      lastError = new Error(`Ollama returned status ${response.status} for model ${model}`);
+      console.warn(lastError.message);
+    } catch (err) {
+      lastError = err;
+      console.warn(`Failed Ollama request for model ${model}:`, err.message);
+    }
+  }
+  throw lastError || new Error('All Ollama models failed to run');
+}
+
+// AI chat endpoint
+app.post('/api/ai/chat', async (req, res) => {
+  const { messages, code, language } = req.body;
+  if (!messages || !Array.isArray(messages)) {
+    return res.status(400).json({ error: 'Messages array is required' });
+  }
+
+  const systemMessage = {
+    role: 'system',
+    content: `You are Quantum Bot, an advanced AI programming assistant embedded in the Quantum IDE.
+The user is working in "${language || 'unknown'}".
+Here is their current code:
+\`\`\`${language || ''}
+${code || ''}
+\`\`\`
+Provide helpful, extremely concise, and technically accurate responses. Limit your answer to 1-2 sentences maximum. Be as brief and direct as possible. If demonstrating solutions, show ONLY the modified lines or a short snippet. Do not explain standard concepts.
+IMPORTANT: Do not output reasoning, thinking, or planning steps. Start your reply directly with the help or solution.`
+  };
+
+  try {
+    const activeModel = await getAvailableOllamaModel();
+    const response = await queryOllamaWithFallback('http://127.0.0.1:11434/api/chat', {
+      model: activeModel,
+      messages: [systemMessage, ...messages],
+      stream: false,
+      think: false,
+      options: {
+        num_predict: 250,
+        temperature: 0.3
+      }
+    });
+
+    if (!response.ok) {
+      throw new Error(`Ollama returned status ${response.status}`);
+    }
+
+    const data = await response.json();
+    res.json({
+      success: true,
+      message: data.message?.content || 'No response from AI model.'
+    });
+  } catch (error) {
+    console.error('Ollama Chat error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Ollama is offline or model is not running. Start Ollama and pull your model.'
+    });
+  }
+});
+
+// AI explain compile error endpoint
+app.post('/api/ai/explain-error', async (req, res) => {
+  const { code, language, error } = req.body;
+  if (!error) {
+    return res.status(400).json({ error: 'Error message is required' });
+  }
+
+  const promptContent = `You are Quantum Bot, an expert compiler troubleshooter.
+The user is coding in "${language || 'unknown'}".
+The compilation or runtime process failed with the following error:
+\`\`\`
+${error}
+\`\`\`
+
+Here is their current code:
+\`\`\`${language || ''}
+${code || ''}
+\`\`\`
+
+Analyze the error and the code. Explain in 1-2 sentences what the issue is, specify the line number, and then provide a short code snippet showing the fix. Do not write introductory or concluding filler text. Do not output reasoning or thinking steps.`;
+
+  try {
+    const activeModel = await getAvailableOllamaModel();
+    const response = await queryOllamaWithFallback('http://127.0.0.1:11434/api/chat', {
+      model: activeModel,
+      messages: [{ role: 'user', content: promptContent }],
+      stream: false,
+      think: false,
+      options: {
+        num_predict: 300,
+        temperature: 0.3
+      }
+    });
+
+    if (!response.ok) {
+      throw new Error(`Ollama returned status ${response.status}`);
+    }
+
+    const data = await response.json();
+    res.json({
+      success: true,
+      explanation: data.message?.content || 'No explanation available.'
+    });
+  } catch (error) {
+    console.error('Ollama Explain error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Ollama is offline. Ensure Ollama is running.'
+    });
+  }
+});
+
+app.get('/api/test-version', (req, res) => {
+  res.json({ version: 2 });
 });
 
 app.listen(PORT, () => {

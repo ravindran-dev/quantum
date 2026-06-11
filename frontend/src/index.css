@@ -5,12 +5,12 @@
 }
 
 body {
-  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-  background-color: #1e1e1e;
-  color: #d4d4d4;
+  font-family: 'Inter', sans-serif;
+  background-color: #0B1220;
+  color: #F8FAFC;
   overflow: hidden;
 }
 
 code {
-  font-family: 'Courier New', Courier, monospace;
+  font-family: 'JetBrains Mono', monospace;
 }
