@@ -47,6 +47,14 @@ function App() {
   const [activeFileName, setActiveFileName] = useState('');
   const [sidebarSearch, setSidebarSearch] = useState('');
 
+  const [workspacePath, setWorkspacePath] = useState('');
+  const [recentOpenedFiles, setRecentOpenedFiles] = useState([]);
+  const [recentCompiledFiles, setRecentCompiledFiles] = useState([]);
+  const [showNewFileModal, setShowNewFileModal] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+  const [newFileLanguage, setNewFileLanguage] = useState('python');
+  const [newFileError, setNewFileError] = useState('');
+
   // UI Panels Layout Dimensions
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [bottomPanelHeight, setBottomPanelHeight] = useState(300);
@@ -68,45 +76,347 @@ function App() {
   };
 
   const handleCreateNewFile = () => {
-    const fileName = window.prompt("Enter new file name (e.g. script.py, demo.cpp):");
-    if (!fileName) return;
-    const trimmed = fileName.trim();
-    if (!trimmed) return;
-    
-    // Get latest files from state updater to prevent React closure issues
-    setProjectFiles(currentFiles => {
-      if (currentFiles.some(f => f.name.toLowerCase() === trimmed.toLowerCase())) {
-        alert("A file with this name already exists.");
-        return currentFiles;
-      }
-      
-      const detectedLang = detectLanguageFromFileName(trimmed) || 'python';
-      const initialContent = defaultCode[detectedLang] || '';
-      
-      const newFile = {
-        name: trimmed,
-        language: detectedLang,
-        content: initialContent
-      };
-      
-      if (isLoggedIn && userEmail) {
-        axios.post(`${BACKEND_URL}/api/project-files/save`, {
+    setNewFileName('');
+    setNewFileError('');
+    setNewFileLanguage(language);
+    setShowNewFileModal(true);
+  };
+
+  const handleConfirmCreateNewFile = async () => {
+    const trimmed = newFileName.trim();
+    if (!trimmed) {
+      setNewFileError('File name is required');
+      return;
+    }
+
+    const invalidCharRegex = /[<>:"\/\\|?*\x00-\x1F]/;
+    if (invalidCharRegex.test(trimmed)) {
+      setNewFileError('File name contains invalid characters');
+      return;
+    }
+
+    let extension = '.py';
+    if (newFileLanguage === 'cpp') extension = '.cpp';
+    else if (newFileLanguage === 'java') extension = '.java';
+
+    let finalName = trimmed;
+    if (!trimmed.toLowerCase().endsWith(extension)) {
+      finalName = trimmed + extension;
+    }
+
+    if (projectFiles.some(f => f.name.toLowerCase() === finalName.toLowerCase())) {
+      setNewFileError('A file with this name already exists.');
+      return;
+    }
+
+    const initialContent = defaultCode[newFileLanguage] || '';
+    const newFile = {
+      name: finalName,
+      language: newFileLanguage,
+      content: initialContent
+    };
+
+    if (isLoggedIn && userEmail) {
+      try {
+        await axios.post(`${BACKEND_URL}/api/project-files/save`, {
           email: userEmail,
-          name: trimmed,
-          language: detectedLang,
+          name: finalName,
           content: initialContent
-        }).then(() => {
-          handleOpenProjectFile(newFile);
-        }).catch(err => console.error("Failed to save new file to server:", err));
-      } else {
-        const updated = [...currentFiles, newFile];
-        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-        setTimeout(() => handleOpenProjectFile(newFile), 0);
+        });
+        
+        setProjectFiles(prev => {
+          const updated = [...prev, { ...newFile, updated_at: new Date().toISOString() }];
+          return updated;
+        });
+        
+        setShowNewFileModal(false);
+        setNewFileName('');
+        setTimeout(() => handleOpenProjectFile(newFile), 50);
+      } catch (err) {
+        console.error(err);
+        setNewFileError('Failed to create file on server.');
       }
+    } else {
+      setProjectFiles(prev => {
+        const updated = [...prev, newFile];
+        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
+        return updated;
+      });
+      setShowNewFileModal(false);
+      setNewFileName('');
+      setTimeout(() => handleOpenProjectFile(newFile), 50);
+    }
+  };
+
+  const handleRenameProjectFile = async (oldName, e) => {
+    if (e) e.stopPropagation();
+    const newName = window.prompt(`Rename "${oldName}" to:`, oldName);
+    if (!newName) return;
+    const trimmed = newName.trim();
+    if (!trimmed || trimmed === oldName) return;
+
+    const invalidCharRegex = /[<>:"\/\\|?*\x00-\x1F]/;
+    if (invalidCharRegex.test(trimmed)) {
+      alert('File name contains invalid characters.');
+      return;
+    }
+
+    const oldExt = oldName.split('.').pop();
+    let finalName = trimmed;
+    if (!trimmed.toLowerCase().endsWith(`.${oldExt}`)) {
+      finalName = trimmed + `.${oldExt}`;
+    }
+
+    if (projectFiles.some(f => f.name.toLowerCase() === finalName.toLowerCase())) {
+      alert('A file with this name already exists.');
+      return;
+    }
+
+    if (isLoggedIn && userEmail) {
+      try {
+        await axios.post(`${BACKEND_URL}/api/project-files/rename`, {
+          email: userEmail,
+          oldName,
+          newName: finalName
+        });
+
+        setProjectFiles(prev => {
+          return prev.map(f => f.name === oldName ? { ...f, name: finalName, updated_at: new Date().toISOString() } : f);
+        });
+
+        const nextTabs = openTabs.map(t => t === oldName ? finalName : t);
+        setOpenTabs(nextTabs);
+        if (activeFileName === oldName) {
+          setActiveFileName(finalName);
+        }
+
+        const nextOpened = recentOpenedFiles.map(t => t === oldName ? finalName : t);
+        const nextCompiled = recentCompiledFiles.map(t => t === oldName ? finalName : t);
+        setRecentOpenedFiles(nextOpened);
+        setRecentCompiledFiles(nextCompiled);
+
+        axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
+          email: userEmail,
+          state: {
+            lastOpenedFile: activeFileName === oldName ? finalName : activeFileName,
+            openTabs: nextTabs,
+            recentOpenedFiles: nextOpened,
+            recentCompiledFiles: nextCompiled
+          }
+        }).catch(console.error);
+
+      } catch (err) {
+        console.error(err);
+        alert(err.response?.data?.error || 'Failed to rename file.');
+      }
+    } else {
+      setProjectFiles(prev => {
+        const updated = prev.map(f => f.name === oldName ? { ...f, name: finalName } : f);
+        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
+        return updated;
+      });
+
+      const nextTabs = openTabs.map(t => t === oldName ? finalName : t);
+      setOpenTabs(nextTabs);
+      if (activeFileName === oldName) {
+        setActiveFileName(finalName);
+      }
+      const nextOpened = recentOpenedFiles.map(t => t === oldName ? finalName : t);
+      const nextCompiled = recentCompiledFiles.map(t => t === oldName ? finalName : t);
+      setRecentOpenedFiles(nextOpened);
+      setRecentCompiledFiles(nextCompiled);
+      localStorage.setItem('quantum_local_opened', JSON.stringify(nextOpened));
+      localStorage.setItem('quantum_local_compiled', JSON.stringify(nextCompiled));
+      localStorage.setItem('quantum_local_tabs', JSON.stringify(nextTabs));
+      localStorage.setItem('quantum_local_active', activeFileName === oldName ? finalName : activeFileName);
+    }
+  };
+
+  const handleForceSave = async (fileName, currentCode) => {
+    if (!fileName) return;
+    setProjectFiles(prev => {
+      const updated = prev.map(f => f.name === fileName ? { ...f, content: currentCode } : f);
+      if (!isLoggedIn) {
+        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
+      }
+      return updated;
+    });
+
+    if (isLoggedIn && userEmail) {
+      setSaveStatus('saving');
+      try {
+        await axios.post(`${BACKEND_URL}/api/project-files/save`, {
+          email: userEmail,
+          name: fileName,
+          content: currentCode
+        });
+        setSaveStatus('success');
+      } catch (err) {
+        console.error("Force save error", err);
+        setSaveStatus('failed');
+      }
+    }
+  };
+
+  const handleOpenWorkspaceFolder = async () => {
+    if (!isLoggedIn || !userEmail) return;
+    try {
+      await axios.post(`${BACKEND_URL}/api/workspace/open`, { email: userEmail });
+    } catch (err) {
+      console.error(err);
+      alert('Failed to open workspace folder.');
+    }
+  };
+
+  const handleClearWorkspace = async () => {
+    if (!isLoggedIn || !userEmail) return;
+    const confirmClear = window.confirm("WARNING: Are you sure you want to CLEAR the workspace? This will permanently delete ALL files in your folder on the server.");
+    if (!confirmClear) return;
+
+    try {
+      await axios.delete(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}`);
       
-      return [...currentFiles, newFile];
+      setProjectFiles([]);
+      setActiveFileName('');
+      setCode('');
+      setOpenTabs([]);
+      setRecentOpenedFiles([]);
+      setRecentCompiledFiles([]);
+
+      await axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
+        email: userEmail,
+        state: {
+          lastOpenedFile: '',
+          openTabs: [],
+          recentOpenedFiles: [],
+          recentCompiledFiles: []
+        }
+      });
+      alert('Workspace cleared successfully.');
+    } catch (err) {
+      console.error(err);
+      alert('Failed to clear workspace.');
+    }
+  };
+
+  const handleClearLocalFiles = () => {
+    const confirmClear = window.confirm("Are you sure you want to clear all your local browser files?");
+    if (!confirmClear) return;
+    
+    localStorage.removeItem('quantum_local_files');
+    localStorage.removeItem('quantum_local_opened');
+    localStorage.removeItem('quantum_local_compiled');
+    localStorage.removeItem('quantum_local_active');
+    localStorage.removeItem('quantum_local_tabs');
+    
+    setProjectFiles([]);
+    setActiveFileName('');
+    setCode('');
+    setOpenTabs([]);
+    setRecentOpenedFiles([]);
+    setRecentCompiledFiles([]);
+    alert('Local browser files cleared.');
+  };
+
+  const updateCompiledHistory = (fileName) => {
+    if (!fileName) return;
+    setRecentCompiledFiles(prev => {
+      const filtered = prev.filter(f => f !== fileName);
+      const updated = [fileName, ...filtered].slice(0, 5);
+      if (!isLoggedIn) {
+        localStorage.setItem('quantum_local_compiled', JSON.stringify(updated));
+      } else {
+        axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
+          email: userEmail,
+          state: {
+            lastOpenedFile: activeFileName,
+            openTabs,
+            recentOpenedFiles,
+            recentCompiledFiles: updated
+          }
+        }).catch(err => console.error(err));
+      }
+      return updated;
     });
   };
+
+  const formatModifiedTime = (timeStr) => {
+    if (!timeStr) return '';
+    const date = new Date(timeStr);
+    if (isNaN(date.getTime())) return '';
+    
+    const now = new Date();
+    const diffMs = now - date;
+    const diffMins = Math.floor(diffMs / 60000);
+    const diffHours = Math.floor(diffMins / 60);
+    
+    if (diffMins < 1) return 'Just now';
+    if (diffMins < 60) return `${diffMins}m ago`;
+    if (diffHours < 24) return `${diffHours}h ago`;
+    
+    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  };
+
+  const getFileIcon = (name) => {
+    const ext = name.split('.').pop().toLowerCase();
+    switch (ext) {
+      case 'cpp':
+      case 'cc':
+      case 'c':
+      case 'h':
+        return (
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00599C" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <text x="7" y="18" fill="#00599C" fontSize="8" fontWeight="bold" fontFamily="sans-serif">C+</text>
+          </svg>
+        );
+      case 'py':
+        return (
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3776AB" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <text x="7" y="18" fill="#3776AB" fontSize="8" fontWeight="bold" fontFamily="sans-serif">PY</text>
+          </svg>
+        );
+      case 'java':
+        return (
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f89820" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <text x="7" y="18" fill="#f89820" fontSize="8" fontWeight="bold" fontFamily="sans-serif">JV</text>
+          </svg>
+        );
+      default:
+        return (
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+        );
+    }
+  };
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (isLoggedIn && userEmail && activeFileName && code !== undefined) {
+        const url = `${BACKEND_URL}/api/project-files/save`;
+        const payload = JSON.stringify({
+          email: userEmail,
+          name: activeFileName,
+          content: code
+        });
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true
+        });
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isLoggedIn, userEmail, activeFileName, code]);
   const [activeTerminalTab, setActiveTerminalTab] = useState('console'); // console, debug, problems
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [bottomPanelCollapsed, setBottomPanelCollapsed] = useState(false);
@@ -197,58 +507,91 @@ function App() {
   };
 
   useEffect(() => {
-    if (!isLoggedIn || !userEmail) {
-      const stored = localStorage.getItem('quantum_local_files');
-      let files = [];
-      if (stored) {
-        try {
-          files = JSON.parse(stored);
-        } catch (e) {
-          console.error('Error parsing local files:', e);
+    const loadWorkspace = async () => {
+      if (!isLoggedIn || !userEmail) {
+        const stored = localStorage.getItem('quantum_local_files');
+        let files = [];
+        if (stored) {
+          try { files = JSON.parse(stored); } catch (e) { console.error(e); }
         }
-      }
-      if (!files || files.length === 0) {
-        files = [
-          { name: 'main.cpp', language: 'cpp', content: defaultCode.cpp },
-          { name: 'main.py', language: 'python', content: defaultCode.python },
-          { name: 'Main.java', language: 'java', content: defaultCode.java }
-        ];
-        localStorage.setItem('quantum_local_files', JSON.stringify(files));
-      }
-      setProjectFiles(files);
-      if (files.length > 0) {
-        const activeExists = files.some(f => f.name === activeFileName);
-        const nextActive = activeExists ? activeFileName : files[0].name;
-        const activeFile = files.find(f => f.name === nextActive) || files[0];
-        
-        setActiveFileName(nextActive);
-        setLanguage(activeFile.language || detectLanguageFromFileName(nextActive) || 'cpp');
-        setCode(activeFile.content);
-        setOpenTabs(files.map(f => f.name));
-      }
-      return;
-    }
-    const loadProjectFiles = async () => {
-      try {
-        const response = await axios.get(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}`);
-        const files = Array.isArray(response.data.files) ? response.data.files : [];
+        if (!files || files.length === 0) {
+          files = [
+            { name: 'main.cpp', language: 'cpp', content: defaultCode.cpp },
+            { name: 'main.py', language: 'python', content: defaultCode.python },
+            { name: 'Main.java', language: 'java', content: defaultCode.java }
+          ];
+          localStorage.setItem('quantum_local_files', JSON.stringify(files));
+        }
         setProjectFiles(files);
-        
+        setWorkspacePath('Browser Local Storage');
+
+        const localOpened = JSON.parse(localStorage.getItem('quantum_local_opened') || '[]');
+        const localCompiled = JSON.parse(localStorage.getItem('quantum_local_compiled') || '[]');
+        setRecentOpenedFiles(localOpened);
+        setRecentCompiledFiles(localCompiled);
+
+        const localTabs = JSON.parse(localStorage.getItem('quantum_local_tabs') || '[]');
+        const localActive = localStorage.getItem('quantum_local_active') || '';
+
         if (files.length > 0) {
-          const first = files[0];
-          setActiveFileName(first.name);
-          setLanguage(first.language || detectLanguageFromFileName(first.name) || language);
-          setCode(first.content);
-          setOpenTabs(files.map(f => f.name));
+          const nextActive = files.some(f => f.name === localActive) ? localActive : files[0].name;
+          const activeFile = files.find(f => f.name === nextActive) || files[0];
+          setActiveFileName(nextActive);
+          setLanguage(activeFile.language || detectLanguageFromFileName(nextActive) || 'cpp');
+          setCode(activeFile.content);
+          setOpenTabs(localTabs.length > 0 ? localTabs.filter(t => files.some(f => f.name === t)) : [nextActive]);
+        }
+        return;
+      }
+
+      try {
+        const fileResponse = await axios.get(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}`);
+        const files = Array.isArray(fileResponse.data.files) ? fileResponse.data.files : [];
+        setProjectFiles(files);
+        if (fileResponse.data.workspacePath) {
+          setWorkspacePath(fileResponse.data.workspacePath);
+        }
+
+        const stateResponse = await axios.get(`${BACKEND_URL}/api/workspace/state/${encodeURIComponent(userEmail)}`);
+        const wState = stateResponse.data || {};
+        
+        const restoredOpened = Array.isArray(wState.recentOpenedFiles) ? wState.recentOpenedFiles : [];
+        const restoredCompiled = Array.isArray(wState.recentCompiledFiles) ? wState.recentCompiledFiles : [];
+        setRecentOpenedFiles(restoredOpened);
+        setRecentCompiledFiles(restoredCompiled);
+
+        let restoredActive = wState.lastOpenedFile || '';
+        let restoredTabs = Array.isArray(wState.openTabs) ? wState.openTabs : [];
+
+        restoredTabs = restoredTabs.filter(tab => files.some(f => f.name === tab));
+        if (restoredActive && !files.some(f => f.name === restoredActive)) {
+          restoredActive = '';
+        }
+
+        if (files.length > 0) {
+          if (!restoredActive) {
+            restoredActive = files[0].name;
+          }
+          if (restoredTabs.length === 0) {
+            restoredTabs = [restoredActive];
+          }
+
+          const activeFile = files.find(f => f.name === restoredActive) || files[0];
+          setActiveFileName(restoredActive);
+          setLanguage(activeFile.language || detectLanguageFromFileName(restoredActive) || 'cpp');
+          setCode(activeFile.content);
+          setOpenTabs(restoredTabs);
         } else {
-          setActiveFileName('main.cpp');
-          setOpenTabs(['main.cpp']);
+          setActiveFileName('');
+          setCode('');
+          setOpenTabs([]);
         }
       } catch (err) {
-        console.error('Failed to load files', err);
+        console.error("Failed to load user workspace:", err);
       }
     };
-    loadProjectFiles();
+
+    loadWorkspace();
   }, [isLoggedIn, userEmail]);
 
   const handleFilesUploadClick = () => {
@@ -307,6 +650,10 @@ function App() {
   };
 
   function handleOpenProjectFile(file) {
+    if (activeFileName && code !== undefined) {
+      handleForceSave(activeFileName, code);
+    }
+
     setActiveFileName(file.name);
     const fileLang = file.language || detectLanguageFromFileName(file.name) || language;
     setLanguage(fileLang);
@@ -314,13 +661,35 @@ function App() {
     setOutput('');
     setError('');
     
-    // Clear old errors
     updateErrorDecoration(null);
     setCompilationErrorLine(null);
 
+    let nextTabs = openTabs;
     if (!openTabs.includes(file.name)) {
-      setOpenTabs([...openTabs, file.name]);
+      nextTabs = [...openTabs, file.name];
+      setOpenTabs(nextTabs);
     }
+
+    setRecentOpenedFiles(prev => {
+      const filtered = prev.filter(f => f !== file.name);
+      const updated = [file.name, ...filtered].slice(0, 5);
+      if (!isLoggedIn) {
+        localStorage.setItem('quantum_local_opened', JSON.stringify(updated));
+        localStorage.setItem('quantum_local_active', file.name);
+        localStorage.setItem('quantum_local_tabs', JSON.stringify(nextTabs));
+      } else {
+        axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
+          email: userEmail,
+          state: {
+            lastOpenedFile: file.name,
+            openTabs: nextTabs,
+            recentOpenedFiles: updated,
+            recentCompiledFiles
+          }
+        }).catch(err => console.error(err));
+      }
+      return updated;
+    });
   }
 
   const handleCloseTab = (fileName, e) => {
@@ -328,42 +697,72 @@ function App() {
     const remaining = openTabs.filter(t => t !== fileName);
     setOpenTabs(remaining);
 
+    let nextActive = activeFileName;
     if (activeFileName === fileName) {
       if (remaining.length > 0) {
-        const nextActive = remaining[remaining.length - 1];
+        nextActive = remaining[remaining.length - 1];
         setActiveFileName(nextActive);
         
-        // Find inside project files
         const file = projectFiles.find(f => f.name === nextActive);
         if (file) {
           setLanguage(file.language || detectLanguageFromFileName(file.name) || language);
           setCode(file.content);
         } else {
-          // Fallback to defaults
           const nextLang = detectLanguageFromFileName(nextActive) || language;
           setLanguage(nextLang);
           setCode(defaultCode[nextLang]);
         }
       } else {
+        nextActive = '';
         setActiveFileName('');
         setCode('');
       }
+    }
+
+    if (isLoggedIn) {
+      axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
+        email: userEmail,
+        state: {
+          lastOpenedFile: nextActive,
+          openTabs: remaining,
+          recentOpenedFiles,
+          recentCompiledFiles
+        }
+      }).catch(err => console.error(err));
+    } else {
+      localStorage.setItem('quantum_local_tabs', JSON.stringify(remaining));
+      localStorage.setItem('quantum_local_active', nextActive);
     }
   };
 
   const handleDeleteProjectFile = async (fileName, e) => {
     e.stopPropagation();
+    const confirmDelete = window.confirm(`Are you sure you want to delete "${fileName}"?`);
+    if (!confirmDelete) return;
+
     if (isLoggedIn && userEmail) {
       try {
         await axios.delete(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}/${encodeURIComponent(fileName)}`);
         setProjectFiles(prev => prev.filter(f => f.name !== fileName));
         handleCloseTab(fileName, e);
+        
+        const nextOpened = recentOpenedFiles.filter(f => f !== fileName);
+        const nextCompiled = recentCompiledFiles.filter(f => f !== fileName);
+        setRecentOpenedFiles(nextOpened);
+        setRecentCompiledFiles(nextCompiled);
       } catch (err) { console.error('Failed to delete file', err); }
     } else {
       const updated = projectFiles.filter(f => f.name !== fileName);
       setProjectFiles(updated);
       localStorage.setItem('quantum_local_files', JSON.stringify(updated));
       handleCloseTab(fileName, e);
+
+      const nextOpened = recentOpenedFiles.filter(f => f !== fileName);
+      const nextCompiled = recentCompiledFiles.filter(f => f !== fileName);
+      setRecentOpenedFiles(nextOpened);
+      setRecentCompiledFiles(nextCompiled);
+      localStorage.setItem('quantum_local_opened', JSON.stringify(nextOpened));
+      localStorage.setItem('quantum_local_compiled', JSON.stringify(nextCompiled));
     }
   };
 
@@ -371,11 +770,11 @@ function App() {
     const nextCode = value || '';
     setCode(nextCode);
 
-    // Clear Monaco error highlights while typing
     updateErrorDecoration(null);
     setCompilationErrorLine(null);
     setCompilationErrorCol(null);
     setCompilationErrorMsg('');
+    setDebugInfo(null);
 
     if (activeFileName) {
       setProjectFiles(prevFiles => {
@@ -394,7 +793,6 @@ function App() {
           axios.post(`${BACKEND_URL}/api/project-files/save`, {
             email: userEmail,
             name: activeFileName,
-            language: detectLanguageFromFileName(activeFileName) || language,
             content: nextCode
           }).then(() => setSaveStatus('success'))
             .catch(err => {
@@ -511,12 +909,16 @@ function App() {
     setLatencyMs(null);
     setBottomPanelCollapsed(false);
     
-    // Clear old error decorations
     updateErrorDecoration(null);
     setCompilationErrorLine(null);
     setCompilationErrorCol(null);
     setCompilationErrorMsg('');
     setDebugInfo(null);
+
+    if (activeFileName) {
+      await handleForceSave(activeFileName, code);
+      updateCompiledHistory(activeFileName);
+    }
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -529,7 +931,9 @@ function App() {
       const response = await axios.post(`${BACKEND_URL}/api/compile`, {
         code,
         language,
-        input
+        input,
+        email: isLoggedIn ? userEmail : undefined,
+        filename: isLoggedIn ? activeFileName : undefined
       }, {
         signal: abortControllerRef.current.signal
       });
@@ -675,6 +1079,11 @@ function App() {
     const userMsg = { role: 'user', content: promptText };
     setAiMessages(prev => [...prev, userMsg]);
 
+    if (activeFileName) {
+      await handleForceSave(activeFileName, code);
+      updateCompiledHistory(activeFileName);
+    }
+
     try {
       const response = await axios.post(`${BACKEND_URL}/api/ai/chat`, {
         messages: [...aiMessages.filter(m => m.role !== 'error'), userMsg],
@@ -811,6 +1220,8 @@ function App() {
     setProjectFiles([]);
     setActiveFileName('main.cpp');
     setOpenTabs(['main.cpp']);
+    setRecentOpenedFiles([]);
+    setRecentCompiledFiles([]);
     localStorage.removeItem('userEmail');
     localStorage.removeItem('isLoggedIn');
   };
@@ -821,6 +1232,61 @@ function App() {
   return (
     <div className="ide-shell">
       
+      {showNewFileModal && (
+        <div className="modal-overlay" onClick={() => setShowNewFileModal(false)}>
+          <div className="modal-content file-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-close-wrapper">
+              <button className="ai-close-btn" onClick={() => setShowNewFileModal(false)} title="Close Dialog">✕</button>
+            </div>
+            <div className="login-header">
+              <div className="login-badge">CREATE ASSET</div>
+              <h2>NEW FILE CREATOR</h2>
+              <p className="login-subtitle">Specify name and compilation engine for your new code module</p>
+            </div>
+
+            {newFileError && <div className="auth-error-msg">{newFileError}</div>}
+
+            <div className="input-group">
+              <label className="input-label">FILE NAME</label>
+              <div className="input-wrapper">
+                <input 
+                  type="text" 
+                  placeholder="e.g. factorial, main, index" 
+                  value={newFileName} 
+                  onChange={e => {
+                    setNewFileName(e.target.value);
+                    setNewFileError('');
+                  }} 
+                  className="neon-input" 
+                  autoFocus 
+                  onKeyDown={e => e.key === 'Enter' && handleConfirmCreateNewFile()}
+                />
+              </div>
+            </div>
+
+            <div className="input-group">
+              <label className="input-label">COMPILATION LANGUAGE</label>
+              <div className="input-wrapper">
+                <select 
+                  value={newFileLanguage} 
+                  onChange={e => setNewFileLanguage(e.target.value)} 
+                  className="neon-input select-lang"
+                  style={{ width: '100%', padding: '10px', background: 'rgba(0,0,0,0.4)', color: 'var(--text-main)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
+                >
+                  <option value="cpp">C++ (appends .cpp)</option>
+                  <option value="python">Python (appends .py)</option>
+                  <option value="java">Java (appends .java)</option>
+                </select>
+              </div>
+            </div>
+
+            <button onClick={handleConfirmCreateNewFile} className="neon-btn secure-submit-btn" style={{ marginTop: '10px' }}>
+              CREATE FILE
+            </button>
+          </div>
+        </div>
+      )}
+
       {showLoginModal && (
         <div className="modal-overlay" onClick={() => setShowLoginModal(false)}>
           <div className="modal-content" onClick={e => e.stopPropagation()}>
@@ -988,10 +1454,13 @@ function App() {
                   <input className="sidebar-search" type="text" placeholder="FILTER DIRECTORY..." value={sidebarSearch} onChange={e => setSidebarSearch(e.target.value)} />
                 </div>
 
-                <div className="sidebar-section">
+                <div className="sidebar-section" style={{ flex: '1 1 auto', overflowY: 'auto' }}>
                   <div className="sidebar-section-header">
                     <span>LOCAL FILES</span>
                     <div style={{ display: 'flex', gap: '6px' }}>
+                      <button className="sidebar-icon-btn" onClick={handleCreateNewFile} title="New File">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                      </button>
                       <button className="sidebar-icon-btn" onClick={handleFilesUploadClick} title="Upload Files">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 16V4M8 8l4-4 4 4"/><path d="M5 20h14"/></svg>
                       </button>
@@ -1002,15 +1471,89 @@ function App() {
                   </div>
                   <input ref={fileInputRef} type="file" accept=".py,.java,.cpp,.cc,.c,.h,.txt" multiple className="hidden-file-input" onChange={handleFilesSelected} />
                   <ul className="file-list">
-                    {filteredFiles.map(file => (
-                      <li key={file.name} className="file-item-row">
-                        <button className={`file-btn ${activeFileName === file.name ? 'active' : ''}`} onClick={() => handleOpenProjectFile(file)}>
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                          <span>{file.name}</span>
-                        </button>
-                        <button className="file-remove-btn" onClick={(e) => handleDeleteProjectFile(file.name, e)}>✕</button>
-                      </li>
-                    ))}
+                    {filteredFiles.length === 0 ? (
+                      <li style={{ padding: '8px 16px', fontSize: '12px', color: 'var(--text-muted)' }}>No files matched</li>
+                    ) : (
+                      filteredFiles.map(file => (
+                        <li key={file.name} className="file-item-row">
+                          <button className={`file-btn ${activeFileName === file.name ? 'active' : ''}`} onClick={() => handleOpenProjectFile(file)}>
+                            {getFileIcon(file.name)}
+                            <div className="file-info-col">
+                              <span className="file-name-text">{file.name}</span>
+                              <span className="file-meta-text">{formatModifiedTime(file.updated_at)}</span>
+                            </div>
+                          </button>
+                          <div className="file-action-buttons">
+                            <button className="file-action-btn rename" onClick={(e) => handleRenameProjectFile(file.name, e)} title="Rename File">
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                            </button>
+                            <button className="file-action-btn delete" onClick={(e) => handleDeleteProjectFile(file.name, e)} title="Delete File">✕</button>
+                          </div>
+                        </li>
+                      ))
+                    )}
+                  </ul>
+                </div>
+
+                <div className="sidebar-section history-sidebar-section animate-fade-in" style={{ flex: '0 0 auto', borderTop: '1px solid var(--border-subtle)', maxHeight: '250px', overflowY: 'auto' }}>
+                  <div className="sidebar-section-header" style={{ marginTop: '10px' }}>
+                    <span>RECENTLY OPENED</span>
+                  </div>
+                  <ul className="file-list history-list-sidebar" style={{ maxHeight: '90px', overflowY: 'auto' }}>
+                    {recentOpenedFiles.length === 0 ? (
+                      <li style={{ padding: '4px 16px', fontSize: '11px', color: 'var(--text-muted)' }}>No recent files</li>
+                    ) : (
+                      recentOpenedFiles.map(fileName => {
+                        const file = projectFiles.find(f => f.name === fileName);
+                        return (
+                          <li key={fileName} className="file-item-row">
+                            <button 
+                              className={`file-btn ${activeFileName === fileName ? 'active' : ''}`}
+                              onClick={() => {
+                                if (file) {
+                                  handleOpenProjectFile(file);
+                                } else {
+                                  alert(`File "${fileName}" not found in current workspace.`);
+                                }
+                              }}
+                            >
+                              {getFileIcon(fileName)}
+                              <span className="file-name-text">{fileName}</span>
+                            </button>
+                          </li>
+                        );
+                      })
+                    )}
+                  </ul>
+
+                  <div className="sidebar-section-header" style={{ marginTop: '8px' }}>
+                    <span>RECENTLY COMPILED</span>
+                  </div>
+                  <ul className="file-list history-list-sidebar" style={{ maxHeight: '90px', overflowY: 'auto' }}>
+                    {recentCompiledFiles.length === 0 ? (
+                      <li style={{ padding: '4px 16px', fontSize: '11px', color: 'var(--text-muted)' }}>No compiled files</li>
+                    ) : (
+                      recentCompiledFiles.map(fileName => {
+                        const file = projectFiles.find(f => f.name === fileName);
+                        return (
+                          <li key={fileName} className="file-item-row">
+                            <button 
+                              className={`file-btn ${activeFileName === fileName ? 'active' : ''}`}
+                              onClick={() => {
+                                if (file) {
+                                  handleOpenProjectFile(file);
+                                } else {
+                                  alert(`File "${fileName}" not found in current workspace.`);
+                                }
+                              }}
+                            >
+                              {getFileIcon(fileName)}
+                              <span className="file-name-text">{fileName}</span>
+                            </button>
+                          </li>
+                        );
+                      })
+                    )}
                   </ul>
                 </div>
               </>
@@ -1142,6 +1685,46 @@ function App() {
                   <div className="settings-label">Ollama API endpoint</div>
                   <input className="neon-input" style={{ padding: '6px', fontSize: '12px' }} type="text" value="http://127.0.0.1:11434" readOnly />
                 </div>
+
+                <div className="settings-divider" style={{ margin: '15px 0', borderTop: '1px solid var(--border-subtle)' }} />
+                
+                <div className="settings-group">
+                  <div className="settings-label" style={{ color: 'var(--accent)', fontWeight: 'bold' }}>WORKSPACE SETTINGS</div>
+                </div>
+
+                <div className="settings-group">
+                  <div className="settings-label">Workspace Location</div>
+                  <input className="neon-input" style={{ padding: '6px', fontSize: '11px', fontFamily: 'monospace' }} type="text" value={workspacePath || 'Browser Local Storage'} readOnly title={workspacePath} />
+                </div>
+
+                {isLoggedIn ? (
+                  <div className="settings-group" style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
+                    <button 
+                      className="neon-btn" 
+                      style={{ flex: 1, padding: '6px 8px', fontSize: '11px' }} 
+                      onClick={handleOpenWorkspaceFolder}
+                    >
+                      OPEN FOLDER
+                    </button>
+                    <button 
+                      className="neon-btn btn-danger" 
+                      style={{ flex: 1, padding: '6px 8px', fontSize: '11px', background: 'rgba(239, 68, 68, 0.15)', borderColor: 'rgba(239, 68, 68, 0.4)', color: '#ef4444' }} 
+                      onClick={handleClearWorkspace}
+                    >
+                      CLEAR WORKSPACE
+                    </button>
+                  </div>
+                ) : (
+                  <div className="settings-group" style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
+                    <button 
+                      className="neon-btn btn-danger" 
+                      style={{ flex: 1, padding: '6px 8px', fontSize: '11px', background: 'rgba(239, 68, 68, 0.15)', borderColor: 'rgba(239, 68, 68, 0.4)', color: '#ef4444' }} 
+                      onClick={handleClearLocalFiles}
+                    >
+                      CLEAR LOCAL FILES
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}

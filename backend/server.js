@@ -451,19 +451,73 @@ app.delete('/api/history/:email/:id', (req, res) => {
   }
 });
 
-// List project files for a user
+// List project files for a user from physical workspace
+const workspaceDir = path.join(__dirname, 'workspace');
+if (!fs.existsSync(workspaceDir)) {
+  fs.mkdirSync(workspaceDir, { recursive: true });
+}
+
+function sanitizeFolderName(name) {
+  return name.replace(/[<>:"\/\\|?*\x00-\x1F]/g, '_');
+}
+
+const defaultFiles = [
+  { name: 'main.cpp', content: `#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    cout << "Hello, Quantum C++!" << endl;\n    return 0;\n}` },
+  { name: 'main.py', content: `print("Hello, Quantum Python!")` },
+  { name: 'Main.java', content: `public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello, Quantum Java!");\n    }\n}` }
+];
+
+function detectLanguageFromFileName(fileName) {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.java')) return 'java';
+  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.c') || lower.endsWith('.h')) return 'cpp';
+  return 'python';
+}
+
 app.get('/api/project-files/:email', (req, res) => {
   const { email } = req.params;
 
   try {
-    const stmt = db.prepare(`
-      SELECT filename as name, language, content, updated_at
-      FROM project_files
-      WHERE email = ?
-      ORDER BY updated_at DESC, id DESC
-    `);
-    const files = stmt.all(email);
-    res.json({ files });
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+
+    if (!fs.existsSync(userWorkspaceDir)) {
+      fs.mkdirSync(userWorkspaceDir, { recursive: true });
+      // Populate default files
+      defaultFiles.forEach(file => {
+        fs.writeFileSync(path.join(userWorkspaceDir, file.name), file.content);
+      });
+    }
+
+    // Read all files in workspace
+    const filenames = fs.readdirSync(userWorkspaceDir);
+    const files = [];
+
+    filenames.forEach(filename => {
+      if (filename === '.quantum_state.json' || filename.startsWith('.')) return;
+      const filePath = path.join(userWorkspaceDir, filename);
+      try {
+        const stat = fs.statSync(filePath);
+        if (stat.isFile()) {
+          const content = fs.readFileSync(filePath, 'utf8');
+          const language = detectLanguageFromFileName(filename);
+          files.push({
+            name: filename,
+            language,
+            content,
+            updated_at: stat.mtime.toISOString()
+          });
+        }
+      } catch (e) {
+        // Skip files that fail to read
+      }
+    });
+
+    // Sort files by modified time desc
+    files.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+
+    res.json({ files, workspacePath: path.resolve(userWorkspaceDir) });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve project files: ' + error.message });
   }
@@ -471,27 +525,57 @@ app.get('/api/project-files/:email', (req, res) => {
 
 // Save or update one project file for a user
 app.post('/api/project-files/save', (req, res) => {
-  const { email, name, language, content } = req.body;
+  const { email, name, content } = req.body;
 
-  if (!email || !name || !language || typeof content !== 'string') {
-    return res.status(400).json({ error: 'Email, name, language, and content are required' });
+  if (!email || !name || typeof content !== 'string') {
+    return res.status(400).json({ error: 'Email, name, and content are required' });
   }
 
   try {
-    const stmt = db.prepare(`
-      INSERT INTO project_files (email, filename, language, content, updated_at)
-      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(email, filename)
-      DO UPDATE SET
-        language = excluded.language,
-        content = excluded.content,
-        updated_at = CURRENT_TIMESTAMP
-    `);
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+    if (!fs.existsSync(userWorkspaceDir)) {
+      fs.mkdirSync(userWorkspaceDir, { recursive: true });
+    }
 
-    stmt.run(email, name, language, content);
+    const safeName = path.basename(name);
+    const filePath = path.join(userWorkspaceDir, safeName);
+    
+    fs.writeFileSync(filePath, content);
     res.json({ success: true, message: 'Project file saved successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save project file: ' + error.message });
+  }
+});
+
+// Rename a project file
+app.post('/api/project-files/rename', (req, res) => {
+  const { email, oldName, newName } = req.body;
+
+  if (!email || !oldName || !newName) {
+    return res.status(400).json({ error: 'Email, oldName, and newName are required' });
+  }
+
+  try {
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+    const safeOldName = path.basename(oldName);
+    const safeNewName = path.basename(newName);
+
+    const oldPath = path.join(userWorkspaceDir, safeOldName);
+    const newPath = path.join(userWorkspaceDir, safeNewName);
+
+    if (!fs.existsSync(oldPath)) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+    if (fs.existsSync(newPath)) {
+      return res.status(400).json({ error: 'A file with this name already exists' });
+    }
+
+    fs.renameSync(oldPath, newPath);
+    res.json({ success: true, message: 'File renamed successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to rename file: ' + error.message });
   }
 });
 
@@ -500,10 +584,13 @@ app.delete('/api/project-files/:email/:filename', (req, res) => {
   const { email, filename } = req.params;
 
   try {
-    const stmt = db.prepare('DELETE FROM project_files WHERE email = ? AND filename = ?');
-    const result = stmt.run(email, filename);
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+    const safeName = path.basename(filename);
+    const filePath = path.join(userWorkspaceDir, safeName);
 
-    if (result.changes > 0) {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
       res.json({ success: true, message: 'Project file deleted' });
     } else {
       res.status(404).json({ error: 'Project file not found' });
@@ -513,28 +600,120 @@ app.delete('/api/project-files/:email/:filename', (req, res) => {
   }
 });
 
-// Delete all project files for a user
+// Delete all project files for a user (Clear Workspace)
 app.delete('/api/project-files/:email', (req, res) => {
   const { email } = req.params;
 
   try {
-    const stmt = db.prepare('DELETE FROM project_files WHERE email = ?');
-    const result = stmt.run(email);
-    res.json({ success: true, deletedCount: result.changes });
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+
+    if (fs.existsSync(userWorkspaceDir)) {
+      const files = fs.readdirSync(userWorkspaceDir);
+      files.forEach(file => {
+        const filePath = path.join(userWorkspaceDir, file);
+        if (fs.statSync(filePath).isFile()) {
+          fs.unlinkSync(filePath);
+        }
+      });
+      res.json({ success: true, message: 'Workspace cleared successfully' });
+    } else {
+      res.json({ success: true, message: 'Workspace already empty' });
+    }
   } catch (error) {
-    res.status(500).json({ error: 'Failed to clear project files: ' + error.message });
+    res.status(500).json({ error: 'Failed to clear workspace: ' + error.message });
+  }
+});
+
+// Open workspace folder in native explorer
+app.post('/api/workspace/open', (req, res) => {
+  const { email } = req.body;
+  if (!email) {
+    return res.status(400).json({ error: 'Email is required' });
+  }
+
+  try {
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+
+    if (!fs.existsSync(userWorkspaceDir)) {
+      fs.mkdirSync(userWorkspaceDir, { recursive: true });
+    }
+
+    const command = process.platform === 'win32' ? 'explorer.exe' :
+                    process.platform === 'darwin' ? 'open' : 'xdg-open';
+                    
+    spawn(command, [userWorkspaceDir], { shell: true, detached: true, stdio: 'ignore' }).unref();
+
+    res.json({ success: true, message: 'Opening workspace folder...' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to open workspace folder: ' + error.message });
+  }
+});
+
+// Get workspace state
+app.get('/api/workspace/state/:email', (req, res) => {
+  const { email } = req.params;
+  try {
+    const sanitizedEmail = sanitizeFolderName(email);
+    const statePath = path.join(workspaceDir, sanitizedEmail, '.quantum_state.json');
+    if (fs.existsSync(statePath)) {
+      const stateContent = fs.readFileSync(statePath, 'utf8');
+      res.json(JSON.parse(stateContent));
+    } else {
+      res.json({
+        lastOpenedFile: '',
+        recentOpenedFiles: [],
+        recentCompiledFiles: [],
+        openTabs: []
+      });
+    }
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve workspace state: ' + error.message });
+  }
+});
+
+// Save workspace state
+app.post('/api/workspace/state/save', (req, res) => {
+  const { email, state } = req.body;
+  if (!email || !state) {
+    return res.status(400).json({ error: 'Email and state are required' });
+  }
+  try {
+    const sanitizedEmail = sanitizeFolderName(email);
+    const userWorkspaceDir = path.join(workspaceDir, sanitizedEmail);
+    if (!fs.existsSync(userWorkspaceDir)) {
+      fs.mkdirSync(userWorkspaceDir, { recursive: true });
+    }
+    const statePath = path.join(userWorkspaceDir, '.quantum_state.json');
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to save workspace state: ' + error.message });
   }
 });
 
 // Compile and execute code
 app.post('/api/compile', async (req, res) => {
-  const { code, language, input } = req.body;
+  const { code, language, input, email, filename } = req.body;
 
   if (!code || !language) {
     return res.status(400).json({ error: 'Code and language are required' });
   }
 
   try {
+    let workspaceFilePath = null;
+    if (email && filename) {
+      const sanitized = sanitizeFolderName(email);
+      const userWorkspaceDir = path.join(workspaceDir, sanitized);
+      if (!fs.existsSync(userWorkspaceDir)) {
+        fs.mkdirSync(userWorkspaceDir, { recursive: true });
+      }
+      workspaceFilePath = path.join(userWorkspaceDir, path.basename(filename));
+      // Save before compilation
+      fs.writeFileSync(workspaceFilePath, code);
+    }
+
     // Query cache to minimize latency
     const cacheKey = shortHash(`${language.toLowerCase()}:${code}:${input || ''}`);
     try {
@@ -554,13 +733,13 @@ app.post('/api/compile', async (req, res) => {
     let result;
     switch (language.toLowerCase()) {
       case 'cpp':
-        result = await compileCpp(code, input);
+        result = await compileCpp(code, input, workspaceFilePath);
         break;
       case 'python':
-        result = await runPython(code, input);
+        result = await runPython(code, input, workspaceFilePath);
         break;
       case 'java':
-        result = await compileJava(code, input);
+        result = await compileJava(code, input, workspaceFilePath);
         break;
       default:
         return res.status(400).json({ error: 'Unsupported language' });
@@ -581,7 +760,7 @@ app.post('/api/compile', async (req, res) => {
 });
 
 // C++ compilation and execution
-async function compileCpp(code, input) {
+async function compileCpp(code, input, workspaceFilePath = null) {
   if (!CPP_COMPILER) {
     return {
       success: false,
@@ -591,17 +770,20 @@ async function compileCpp(code, input) {
   }
 
   const codeHash = shortHash(code);
-  const sourceFile = path.join(cppCacheDir, `${codeHash}.cpp`);
+  const sourceFile = workspaceFilePath || path.join(cppCacheDir, `${codeHash}.cpp`);
   const outputFile = path.join(cppCacheDir, `${codeHash}${CPP_EXEC_EXT}`);
 
-  if (!fs.existsSync(outputFile)) {
+  if (!workspaceFilePath && !fs.existsSync(sourceFile)) {
     fs.writeFileSync(sourceFile, code);
+  }
+
+  if (!fs.existsSync(outputFile)) {
     const compileResult = await runProcess(CPP_COMPILER, [sourceFile, '-std=c++17', '-pipe', '-w', '-O0', `-I${cppCacheDir}`, '-o', outputFile], {
       timeoutMs: 30000
     });
 
     if (compileResult.timedOut) {
-      cleanup([sourceFile, outputFile]);
+      if (!workspaceFilePath) cleanup([sourceFile, outputFile]);
       return {
         success: false,
         output: compileResult.stdout,
@@ -610,7 +792,7 @@ async function compileCpp(code, input) {
     }
 
     if (compileResult.spawnError || compileResult.code !== 0) {
-      cleanup([sourceFile, outputFile]);
+      if (!workspaceFilePath) cleanup([sourceFile, outputFile]);
       return {
         success: false,
         output: compileResult.stderr || compileResult.stdout || `Compiler '${CPP_COMPILER}' returned exit code ${compileResult.code}`,
@@ -647,8 +829,9 @@ async function compileCpp(code, input) {
 }
 
 // Python execution
-async function runPython(code, input) {
-  const execResult = await runProcess(PYTHON_CMD, ['-c', code], {
+async function runPython(code, input, workspaceFilePath = null) {
+  const args = workspaceFilePath ? [workspaceFilePath] : ['-c', code];
+  const execResult = await runProcess(PYTHON_CMD, args, {
     input,
     timeoutMs: 5000
   });
@@ -676,7 +859,7 @@ async function runPython(code, input) {
 }
 
 // Java compilation and execution
-async function compileJava(code, input) {
+async function compileJava(code, input, workspaceFilePath = null) {
   const classNameMatch = code.match(/public\s+class\s+(\w+)/);
   if (!classNameMatch) {
     return {
@@ -689,7 +872,6 @@ async function compileJava(code, input) {
   const className = classNameMatch[1];
   const codeHash = shortHash(code);
   const classDir = path.join(javaCacheDir, `${codeHash}_${className}`);
-  const sourceFile = path.join(classDir, `${className}.java`);
   const classFile = path.join(classDir, `${className}.class`);
 
   if (!fs.existsSync(classDir)) {
@@ -697,13 +879,20 @@ async function compileJava(code, input) {
   }
 
   if (!fs.existsSync(classFile)) {
-    fs.writeFileSync(sourceFile, code);
-    const compileResult = await runProcess('javac', [sourceFile], {
+    let sourceFile;
+    if (workspaceFilePath) {
+      sourceFile = workspaceFilePath;
+    } else {
+      sourceFile = path.join(classDir, `${className}.java`);
+      fs.writeFileSync(sourceFile, code);
+    }
+
+    const compileResult = await runProcess('javac', ['-d', classDir, sourceFile], {
       timeoutMs: 30000
     });
 
     if (compileResult.timedOut) {
-      cleanup([classDir]);
+      if (!workspaceFilePath) cleanup([classDir]);
       return {
         success: false,
         output: compileResult.stdout,
@@ -712,7 +901,7 @@ async function compileJava(code, input) {
     }
 
     if (compileResult.spawnError || compileResult.code !== 0) {
-      cleanup([classDir]);
+      if (!workspaceFilePath) cleanup([classDir]);
       return {
         success: false,
         output: compileResult.stdout || compileResult.stderr,
