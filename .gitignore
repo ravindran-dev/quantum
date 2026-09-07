@@ -3,39 +3,57 @@ node_modules/
 frontend/node_modules/
 backend/node_modules/
 
-# Build
+# Build outputs
 frontend/build/
+frontend/dist/
 dist/
 
-# Temporary compilation files
+# Compiler Cache & Temporary Execution Files (GCC, Java, Python, Node.js)
+backend/cache/
 backend/temp/
+*.gch
 *.class
 *.exe
 *.out
+*.o
+*.obj
+*.pdb
+*.ilk
 
-# Database
+# User Workspaces & Local Execution State
+backend/workspace/
+
+# Database & SQLite State
 backend/*.db
 backend/*.db-shm
 backend/*.db-wal
 backend/quantum_compiler_db.json
+*.sqlite
+*.sqlite3
 
-# Environment
+# Environment & Secrets
 .env
 .env.local
+.env.*.local
 
-# IDE
+# IDE & Editor Configs
 .vscode/
 .idea/
 *.swp
 *.swo
+*.sublime-project
+*.sublime-workspace
 
-# OS
+# Operating System Files
 .DS_Store
 Thumbs.db
+ehthumbs.db
 
 # Logs
 *.log
 npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
 backend.log
 frontend.log
 .vercel
