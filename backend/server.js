@@ -28,7 +28,18 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     email TEXT NOT NULL UNIQUE,
     password TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    name TEXT DEFAULT 'Developer',
+    bio TEXT DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_email TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS user_code (
@@ -43,10 +54,14 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS code_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     email TEXT NOT NULL,
+    filename TEXT,
     language TEXT NOT NULL,
     code TEXT NOT NULL,
     input TEXT,
     output TEXT,
+    message TEXT DEFAULT 'Manual Snapshot',
+    status TEXT DEFAULT 'success',
+    execution_time_ms INTEGER DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
@@ -56,8 +71,29 @@ db.exec(`
     filename TEXT NOT NULL,
     language TEXT NOT NULL,
     content TEXT NOT NULL,
+    folder TEXT DEFAULT '',
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(email, filename)
+  );
+
+  CREATE TABLE IF NOT EXISTS import_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    import_source TEXT DEFAULT 'Upload',
+    status TEXT DEFAULT 'completed',
+    file_size INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS code_comparison_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    v1_label TEXT,
+    v2_label TEXT,
+    diff_summary TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS run_cache (
@@ -68,12 +104,34 @@ db.exec(`
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
+  CREATE TABLE IF NOT EXISTS shared_projects (
+    id TEXT PRIMARY KEY,
+    title TEXT,
+    language TEXT NOT NULL,
+    code TEXT NOT NULL,
+    input TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
   CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+  CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_email);
   CREATE INDEX IF NOT EXISTS idx_user_code ON user_code(email, language);
   CREATE INDEX IF NOT EXISTS idx_history_email ON code_history(email, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_project_files_email ON project_files(email, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_import_history_email ON import_history(email, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_run_cache_created ON run_cache(created_at);
 `);
+
+// Safe migrations for preexisting databases
+try { db.exec("ALTER TABLE users ADD COLUMN name TEXT DEFAULT 'Developer'"); } catch (_) {}
+try { db.exec("ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''"); } catch (_) {}
+try { db.exec("ALTER TABLE users ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP"); } catch (_) {}
+try { db.exec("ALTER TABLE code_history ADD COLUMN filename TEXT"); } catch (_) {}
+try { db.exec("ALTER TABLE code_history ADD COLUMN message TEXT DEFAULT 'Manual Snapshot'"); } catch (_) {}
+try { db.exec("ALTER TABLE code_history ADD COLUMN status TEXT DEFAULT 'success'"); } catch (_) {}
+try { db.exec("ALTER TABLE code_history ADD COLUMN execution_time_ms INTEGER DEFAULT 0"); } catch (_) {}
+try { db.exec("ALTER TABLE project_files ADD COLUMN folder TEXT DEFAULT ''"); } catch (_) {}
+
 
 // Create temp directory for code execution
 const tempDir = path.join(__dirname, 'temp');
@@ -263,10 +321,15 @@ function hashPassword(password) {
 
 // Register endpoint
 app.post('/api/auth/register', (req, res) => {
-  const { email, password } = req.body;
+  const { email, password, name = 'Developer' } = req.body;
 
   if (!email || !password) {
     return res.status(400).json({ success: false, message: 'Email and password are required' });
+  }
+
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(email.trim())) {
+    return res.status(400).json({ success: false, message: 'Invalid email address format' });
   }
 
   if (password.length < 4) {
@@ -275,12 +338,27 @@ app.post('/api/auth/register', (req, res) => {
 
   try {
     const hashedPassword = hashPassword(password);
-    const stmt = db.prepare('INSERT INTO users (email, password) VALUES (?, ?)');
-    stmt.run(email, hashedPassword);
-    res.json({ success: true, message: 'Registration successful' });
+    const stmt = db.prepare('INSERT INTO users (email, password, name, bio) VALUES (?, ?, ?, ?)');
+    const result = stmt.run(email.trim(), hashedPassword, name.trim(), 'Competitive programmer & full-stack developer');
+    
+    // Auto-create default project for user
+    try {
+      db.prepare('INSERT INTO projects (user_email, name) VALUES (?, ?)').run(email.trim(), 'My First Project');
+    } catch (_) {}
+
+    res.json({ 
+      success: true, 
+      message: 'Registration successful',
+      user: {
+        id: result.lastInsertRowid,
+        email: email.trim(),
+        name: name.trim(),
+        bio: 'Competitive programmer & full-stack developer'
+      }
+    });
   } catch (error) {
     if (error.message.includes('UNIQUE constraint')) {
-      res.status(409).json({ success: false, message: 'Email already registered' });
+      res.status(409).json({ success: false, message: 'An account with this email already exists' });
     } else {
       res.status(500).json({ success: false, message: 'Registration failed: ' + error.message });
     }
@@ -297,16 +375,73 @@ app.post('/api/auth/login', (req, res) => {
 
   try {
     const hashedPassword = hashPassword(password);
-    const stmt = db.prepare('SELECT * FROM users WHERE email = ? AND password = ?');
-    const user = stmt.get(email, hashedPassword);
+    const stmt = db.prepare('SELECT id, email, name, bio, password FROM users WHERE email = ?');
+    const user = stmt.get(email.trim());
 
-    if (user) {
-      res.json({ success: true, message: 'Login successful', email: user.email });
+    if (user && user.password === hashedPassword) {
+      res.json({ 
+        success: true, 
+        message: 'Login successful', 
+        user: {
+          id: user.id,
+          email: user.email,
+          name: user.name || 'Developer',
+          bio: user.bio || ''
+        }
+      });
     } else {
-      res.status(401).json({ success: false, message: 'Invalid email or password' });
+      res.status(401).json({ success: false, message: 'Invalid email or password credentials' });
     }
   } catch (error) {
     res.status(500).json({ success: false, message: 'Login failed: ' + error.message });
+  }
+});
+
+// Update Profile endpoint
+app.post('/api/auth/profile', (req, res) => {
+  const { email, name, bio } = req.body;
+  if (!email) {
+    return res.status(400).json({ success: false, message: 'Email is required' });
+  }
+
+  try {
+    db.prepare('UPDATE users SET name = ?, bio = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?')
+      .run(name ? name.trim() : 'Developer', bio ? bio.trim() : '', email.trim());
+
+    const user = db.prepare('SELECT id, email, name, bio FROM users WHERE email = ?').get(email.trim());
+    res.json({ success: true, message: 'Profile updated', user });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Profile update failed: ' + error.message });
+  }
+});
+
+// Change Password endpoint
+app.post('/api/auth/change-password', (req, res) => {
+  const { email, currentPassword, newPassword } = req.body;
+  if (!email || !currentPassword || !newPassword) {
+    return res.status(400).json({ success: false, message: 'All fields are required' });
+  }
+
+  if (newPassword.length < 4) {
+    return res.status(400).json({ success: false, message: 'New password must be at least 4 characters' });
+  }
+
+  try {
+    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim());
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User account not found' });
+    }
+
+    if (user.password !== hashPassword(currentPassword)) {
+      return res.status(401).json({ success: false, message: 'Current password does not match' });
+    }
+
+    db.prepare('UPDATE users SET password = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?')
+      .run(hashPassword(newPassword), email.trim());
+
+    res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to update password: ' + error.message });
   }
 });
 
@@ -392,42 +527,65 @@ app.get('/api/code/:email/:language', (req, res) => {
   }
 });
 
-// Get history for a user
+// Get history for a user with optional filtering
 app.get('/api/history/:email', (req, res) => {
   const { email } = req.params;
+  const { filename, language, limit = 100 } = req.query;
 
   try {
-    const stmt = db.prepare(`
-      SELECT id, language, code, input, output, created_at as timestamp
+    let query = `
+      SELECT id, email, filename, language, code, input, output, message, status, execution_time_ms, created_at as timestamp
       FROM code_history 
       WHERE email = ? 
-      ORDER BY created_at DESC 
-      LIMIT 100
-    `);
-    
-    const history = stmt.all(email);
+    `;
+    const params = [email];
+
+    if (filename) {
+      query += ' AND filename = ?';
+      params.push(filename);
+    }
+    if (language) {
+      query += ' AND language = ?';
+      params.push(language);
+    }
+
+    query += ' ORDER BY created_at DESC LIMIT ?';
+    params.push(Number(limit) || 100);
+
+    const stmt = db.prepare(query);
+    const history = stmt.all(...params);
     res.json({ history });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve history: ' + error.message });
   }
 });
 
-// Save code to history after execution
+// Save code to history (Manual snapshot or Execution record)
 app.post('/api/history/save', (req, res) => {
-  const { email, language, code, input, output } = req.body;
+  const { 
+    email, 
+    filename = 'main.cpp', 
+    language = 'cpp', 
+    code, 
+    input = '', 
+    output = '', 
+    message = 'Manual Snapshot',
+    status = 'success',
+    executionTimeMs = 0
+  } = req.body;
 
-  if (!email || !language || !code) {
-    return res.status(400).json({ error: 'Email, language, and code are required' });
+  if (!email || !code) {
+    return res.status(400).json({ error: 'Email and code are required' });
   }
 
   try {
     const stmt = db.prepare(`
-      INSERT INTO code_history (email, language, code, input, output, created_at)
-      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      INSERT INTO code_history (email, filename, language, code, input, output, message, status, execution_time_ms, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
     `);
     
-    stmt.run(email, language, code, input || '', output || '');
-    res.json({ success: true, message: 'History saved successfully' });
+    const result = stmt.run(email, filename, language, code, input, output, message, status, executionTimeMs);
+    res.json({ success: true, message: 'History saved successfully', id: result.lastInsertRowid });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save history: ' + error.message });
   }
@@ -451,6 +609,98 @@ app.delete('/api/history/:email/:id', (req, res) => {
   }
 });
 
+// Import History endpoints
+app.get('/api/import-history/:email', (req, res) => {
+  const { email } = req.params;
+  try {
+    const stmt = db.prepare('SELECT * FROM import_history WHERE email = ? ORDER BY created_at DESC LIMIT 50');
+    const history = stmt.all(email);
+    res.json({ history });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve import history: ' + error.message });
+  }
+});
+
+app.post('/api/import-history', (req, res) => {
+  const { email, filename, importSource = 'Local Upload', status = 'completed', fileSize = 0 } = req.body;
+  if (!email || !filename) {
+    return res.status(400).json({ error: 'Email and filename are required' });
+  }
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO import_history (email, filename, import_source, status, file_size, created_at)
+      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `);
+    stmt.run(email, filename, importSource, status, fileSize);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to log import: ' + error.message });
+  }
+});
+
+// Intelligent Line-by-line Diff Algorithm
+function computeLineDiff(text1 = '', text2 = '') {
+  const lines1 = text1.split('\n');
+  const lines2 = text2.split('\n');
+  const diff = [];
+  let i = 0, j = 0;
+  let added = 0, removed = 0, unchanged = 0;
+
+  while (i < lines1.length || j < lines2.length) {
+    if (i < lines1.length && j < lines2.length && lines1[i] === lines2[j]) {
+      diff.push({ type: 'unchanged', text: lines1[i], line1: i + 1, line2: j + 1 });
+      unchanged++;
+      i++;
+      j++;
+    } else if (j < lines2.length && (!lines1.slice(i, i + 8).includes(lines2[j]) || i >= lines1.length)) {
+      diff.push({ type: 'added', text: lines2[j], line1: null, line2: j + 1 });
+      added++;
+      j++;
+    } else if (i < lines1.length) {
+      diff.push({ type: 'removed', text: lines1[i], line1: i + 1, line2: null });
+      removed++;
+      i++;
+    }
+  }
+
+  return { diff, summary: { added, removed, unchanged } };
+}
+
+// Code Comparison & Diff Endpoint
+app.post('/api/code-compare', (req, res) => {
+  const { email = 'guest@quantum.ide', filename = 'unknown', v1 = '', v2 = '', v1Label = 'Original Version', v2Label = 'Compared Version' } = req.body;
+  
+  const result = computeLineDiff(v1, v2);
+  const summaryStr = `+${result.summary.added} -${result.summary.removed} =${result.summary.unchanged}`;
+
+  try {
+    db.prepare(`
+      INSERT INTO code_comparison_history (email, filename, v1_label, v2_label, diff_summary, created_at)
+      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `).run(email, filename, v1Label, v2Label, summaryStr);
+  } catch (_) {}
+
+  res.json({
+    success: true,
+    diff: result.diff,
+    summary: result.summary,
+    v1Label,
+    v2Label,
+    filename
+  });
+});
+
+app.get('/api/code-compare/history/:email', (req, res) => {
+  const { email } = req.params;
+  try {
+    const stmt = db.prepare('SELECT * FROM code_comparison_history WHERE email = ? ORDER BY created_at DESC LIMIT 50');
+    const history = stmt.all(email);
+    res.json({ history });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve comparisons: ' + error.message });
+  }
+});
+
 // List project files for a user from physical workspace
 const workspaceDir = path.join(__dirname, 'workspace');
 if (!fs.existsSync(workspaceDir)) {
@@ -471,8 +721,9 @@ function detectLanguageFromFileName(fileName) {
   const lower = fileName.toLowerCase();
   if (lower.endsWith('.py')) return 'python';
   if (lower.endsWith('.java')) return 'java';
-  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.c') || lower.endsWith('.h')) return 'cpp';
-  return 'python';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
+  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.c') || lower.endsWith('.h') || lower.endsWith('.hpp')) return 'cpp';
+  return 'cpp';
 }
 
 app.get('/api/project-files/:email', (req, res) => {
@@ -487,6 +738,12 @@ app.get('/api/project-files/:email', (req, res) => {
       // Populate default files
       defaultFiles.forEach(file => {
         fs.writeFileSync(path.join(userWorkspaceDir, file.name), file.content);
+        try {
+          db.prepare(`
+            INSERT OR IGNORE INTO project_files (email, filename, language, content, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+          `).run(email, file.name, detectLanguageFromFileName(file.name), file.content);
+        } catch (_) {}
       });
     }
 
@@ -523,9 +780,9 @@ app.get('/api/project-files/:email', (req, res) => {
   }
 });
 
-// Save or update one project file for a user
+// Save or update one project file for a user (disk + DB + code history snapshot)
 app.post('/api/project-files/save', (req, res) => {
-  const { email, name, content } = req.body;
+  const { email, name, content, folder = '' } = req.body;
 
   if (!email || !name || typeof content !== 'string') {
     return res.status(400).json({ error: 'Email, name, and content are required' });
@@ -542,6 +799,27 @@ app.post('/api/project-files/save', (req, res) => {
     const filePath = path.join(userWorkspaceDir, safeName);
     
     fs.writeFileSync(filePath, content);
+
+    const lang = detectLanguageFromFileName(safeName);
+
+    // Update in database project_files table
+    try {
+      db.prepare(`
+        INSERT INTO project_files (email, filename, language, content, folder, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(email, filename)
+        DO UPDATE SET content = ?, language = ?, folder = ?, updated_at = CURRENT_TIMESTAMP
+      `).run(email, safeName, lang, content, folder, content, lang, folder);
+    } catch (_) {}
+
+    // Auto-record snapshot in code_history
+    try {
+      db.prepare(`
+        INSERT INTO code_history (email, filename, language, code, input, output, message, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      `).run(email, safeName, lang, content, '', '', 'Saved Version', 'saved');
+    } catch (_) {}
+
     res.json({ success: true, message: 'Project file saved successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save project file: ' + error.message });
@@ -730,8 +1008,10 @@ app.post('/api/compile', async (req, res) => {
       console.error('Cache query error:', cacheErr);
     }
 
+    const startTime = Date.now();
     let result;
-    switch (language.toLowerCase()) {
+    const langLower = language.toLowerCase();
+    switch (langLower) {
       case 'cpp':
         result = await compileCpp(code, input, workspaceFilePath);
         break;
@@ -741,9 +1021,17 @@ app.post('/api/compile', async (req, res) => {
       case 'java':
         result = await compileJava(code, input, workspaceFilePath);
         break;
+      case 'javascript':
+      case 'js':
+      case 'node':
+        result = await runJavascript(code, input, workspaceFilePath);
+        break;
       default:
-        return res.status(400).json({ error: 'Unsupported language' });
+        return res.status(400).json({ error: `Unsupported language "${language}". Supported: C++, Python, Java, JavaScript` });
     }
+
+    const durationMs = Date.now() - startTime;
+    result.executionTimeMs = durationMs;
 
     // Save outputs to run_cache
     try {
@@ -751,6 +1039,28 @@ app.post('/api/compile', async (req, res) => {
         .run(cacheKey, result.success ? 1 : 0, result.output || '', result.error || null);
     } catch (cacheErr) {
       console.error('Cache save error:', cacheErr);
+    }
+
+    // Automatically record persistent execution snapshot in code_history
+    if (email) {
+      try {
+        db.prepare(`
+          INSERT INTO code_history (email, filename, language, code, input, output, message, status, execution_time_ms, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        `).run(
+          email,
+          filename || 'active_code',
+          langLower,
+          code,
+          input || '',
+          result.success ? (result.output || '') : (result.error || ''),
+          result.success ? 'Execution Completed' : 'Execution Failed',
+          result.success ? 'success' : 'error',
+          durationMs
+        );
+      } catch (histErr) {
+        console.error('History save error:', histErr);
+      }
     }
 
     res.json(result);
@@ -795,8 +1105,8 @@ async function compileCpp(code, input, workspaceFilePath = null) {
       if (!workspaceFilePath) cleanup([sourceFile, outputFile]);
       return {
         success: false,
-        output: compileResult.stderr || compileResult.stdout || `Compiler '${CPP_COMPILER}' returned exit code ${compileResult.code}`,
-        error: 'Compilation failed'
+        output: compileResult.stdout || '',
+        error: `Compilation Error:\n${compileResult.stderr || compileResult.stdout || `Compiler returned exit code ${compileResult.code}`}`
       };
     }
   }
@@ -817,8 +1127,8 @@ async function compileCpp(code, input, workspaceFilePath = null) {
   if (execResult.spawnError || execResult.code !== 0) {
     return {
       success: false,
-      output: `${execResult.stdout}${execResult.stderr ? `\n${execResult.stderr}` : ''}`.trim(),
-      error: 'Runtime error'
+      output: execResult.stdout || '',
+      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`
     };
   }
 
@@ -847,8 +1157,8 @@ async function runPython(code, input, workspaceFilePath = null) {
   if (execResult.spawnError || execResult.code !== 0) {
     return {
       success: false,
-      output: execResult.stderr || execResult.stdout,
-      error: 'Runtime error'
+      output: execResult.stdout || '',
+      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`
     };
   }
 
@@ -904,8 +1214,8 @@ async function compileJava(code, input, workspaceFilePath = null) {
       if (!workspaceFilePath) cleanup([classDir]);
       return {
         success: false,
-        output: compileResult.stdout || compileResult.stderr,
-        error: 'Compilation failed'
+        output: compileResult.stdout || '',
+        error: `Compilation Error:\n${compileResult.stderr || compileResult.stdout || 'Compilation failed'}`
       };
     }
   }
@@ -926,8 +1236,38 @@ async function compileJava(code, input, workspaceFilePath = null) {
   if (execResult.spawnError || execResult.code !== 0) {
     return {
       success: false,
-      output: execResult.stderr || execResult.stdout,
-      error: 'Runtime error'
+      output: execResult.stdout || '',
+      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`
+    };
+  }
+
+  return {
+    success: true,
+    output: execResult.stdout || 'Program executed successfully with no output'
+  };
+}
+
+// JavaScript (Node.js) execution
+async function runJavascript(code, input, workspaceFilePath = null) {
+  const args = workspaceFilePath ? [workspaceFilePath] : ['-e', code];
+  const execResult = await runProcess(process.execPath || 'node', args, {
+    input,
+    timeoutMs: 5000
+  });
+
+  if (execResult.timedOut) {
+    return {
+      success: false,
+      output: execResult.stdout,
+      error: 'Execution timeout (5 seconds exceeded)'
+    };
+  }
+
+  if (execResult.spawnError || execResult.code !== 0) {
+    return {
+      success: false,
+      output: execResult.stdout || '',
+      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`
     };
   }
 
@@ -1202,6 +1542,144 @@ Analyze the error and the code. Explain in 1-2 sentences what the issue is, spec
       success: false,
       error: 'Ollama is offline. Ensure Ollama is running.'
     });
+  }
+});
+
+// Share project endpoint
+app.post('/api/share', (req, res) => {
+  const { title = 'Untitled Project', language, code, input } = req.body;
+  if (!code || !language) {
+    return res.status(400).json({ error: 'Code and language are required' });
+  }
+
+  const shareId = crypto.randomBytes(6).toString('hex');
+  try {
+    const stmt = db.prepare('INSERT INTO shared_projects (id, title, language, code, input) VALUES (?, ?, ?, ?, ?)');
+    stmt.run(shareId, title, language, code, input || '');
+    res.json({ success: true, shareId, shareUrl: `${req.protocol}://${req.get('host')}/?share=${shareId}` });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to share project: ' + error.message });
+  }
+});
+
+app.get('/api/share/:id', (req, res) => {
+  const { id } = req.params;
+  try {
+    const stmt = db.prepare('SELECT * FROM shared_projects WHERE id = ?');
+    const project = stmt.get(id);
+    if (project) {
+      res.json({ success: true, project });
+    } else {
+      res.status(404).json({ error: 'Shared project not found' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve shared project: ' + error.message });
+  }
+});
+
+// Diagnostic & Debug Inspection endpoint
+app.post('/api/debug', async (req, res) => {
+  const { code, language, input, filename } = req.body;
+  if (!code || !language) {
+    return res.status(400).json({ error: 'Code and language are required' });
+  }
+
+  try {
+    const diagnostics = [];
+    const lang = language.toLowerCase();
+
+    if (lang === 'cpp') {
+      const tempCpp = path.join(tempDir, `debug_${Date.now()}.cpp`);
+      fs.writeFileSync(tempCpp, code);
+      const result = await runProcess(CPP_COMPILER || 'g++', [
+        '-std=c++17', '-fsyntax-only', '-Wall', '-Wextra', tempCpp
+      ], { timeoutMs: 8000 });
+      cleanup([tempCpp]);
+
+      const rawOutput = (result.stderr || '') + (result.stdout || '');
+      const lines = rawOutput.split('\n');
+      lines.forEach(line => {
+        if (line.includes(': error:') || line.includes(': warning:')) {
+          const parts = line.split(':');
+          const lineNum = parts[1] ? parseInt(parts[1]) : 1;
+          const colNum = parts[2] ? parseInt(parts[2]) : 1;
+          const isErr = line.includes(': error:');
+          diagnostics.push({
+            line: lineNum,
+            col: colNum,
+            type: isErr ? 'error' : 'warning',
+            message: line.substring(line.indexOf(isErr ? 'error:' : 'warning:')).trim()
+          });
+        }
+      });
+
+      return res.json({
+        success: true,
+        diagnostics,
+        exitCode: result.code,
+        summary: diagnostics.length === 0 ? 'All syntax checks passed. No warnings or errors.' : `Found ${diagnostics.length} diagnostic notices.`,
+        raw: rawOutput
+      });
+    } else if (lang === 'python') {
+      const tempPy = path.join(tempDir, `debug_${Date.now()}.py`);
+      fs.writeFileSync(tempPy, code);
+      const result = await runProcess(PYTHON_CMD, ['-m', 'py_compile', tempPy], { timeoutMs: 5000 });
+      cleanup([tempPy]);
+
+      const rawOutput = result.stderr || '';
+      if (result.code !== 0) {
+        const lineMatch = rawOutput.match(/line\s+(\d+)/i);
+        diagnostics.push({
+          line: lineMatch ? parseInt(lineMatch[1]) : 1,
+          col: 1,
+          type: 'error',
+          message: rawOutput.trim()
+        });
+      }
+
+      return res.json({
+        success: true,
+        diagnostics,
+        exitCode: result.code,
+        summary: diagnostics.length === 0 ? 'Python syntax validated successfully.' : 'Syntax error found.',
+        raw: rawOutput
+      });
+    } else if (lang === 'java') {
+      const classNameMatch = code.match(/public\s+class\s+(\w+)/);
+      const className = classNameMatch ? classNameMatch[1] : 'Main';
+      const tempJava = path.join(tempDir, `${className}.java`);
+      fs.writeFileSync(tempJava, code);
+      const result = await runProcess('javac', ['-Xlint:all', tempJava], { timeoutMs: 10000 });
+      cleanup([tempJava, path.join(tempDir, `${className}.class`)]);
+
+      const rawOutput = (result.stderr || '') + (result.stdout || '');
+      const lines = rawOutput.split('\n');
+      lines.forEach(line => {
+        if (line.includes(': error:') || line.includes(': warning:')) {
+          const parts = line.split(':');
+          const lineNum = parts[1] ? parseInt(parts[1]) : 1;
+          const isErr = line.includes(': error:');
+          diagnostics.push({
+            line: lineNum,
+            col: 1,
+            type: isErr ? 'error' : 'warning',
+            message: line.substring(line.indexOf(isErr ? 'error:' : 'warning:')).trim()
+          });
+        }
+      });
+
+      return res.json({
+        success: true,
+        diagnostics,
+        exitCode: result.code,
+        summary: diagnostics.length === 0 ? 'Java compilation and lint check passed with zero issues.' : `Found ${diagnostics.length} notices.`,
+        raw: rawOutput
+      });
+    }
+
+    res.json({ success: true, diagnostics: [], summary: 'Diagnostics completed.' });
+  } catch (error) {
+    res.status(500).json({ error: 'Debugger diagnostic error: ' + error.message });
   }
 });
 

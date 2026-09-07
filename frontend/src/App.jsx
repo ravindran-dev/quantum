@@ -1,1973 +1,1079 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Editor from '@monaco-editor/react';
 import axios from 'axios';
-import History from './components/History';
+import TopBar from './components/TopBar';
+import Sidebar from './components/Sidebar';
+import Console from './components/Console';
+import {
+  AuthModal,
+  ChangePasswordModal,
+  NewFileDialog,
+  NewFolderDialog,
+  RenameFileDialog,
+  HistoryCenterModal,
+  EditProfileModal,
+  SettingsModal,
+  ShortcutsModal,
+  HelpModal,
+  AboutModal,
+  ShareModal,
+  DebugModal
+} from './components/Modals';
+import AuthPage from './components/AuthPage';
 import './App.css';
 
 const BACKEND_URL = 'http://localhost:5000';
+const DEFAULT_EMAIL = 'developer@quantum.ide';
 
 const defaultCode = {
   cpp: `#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    cout << "Hello, Quantum C++!" << endl;\n    return 0;\n}`,
   python: `print("Hello, Quantum Python!")`,
-  java: `public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello, Quantum Java!");\n    }\n}`
+  java: `public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello, Quantum Java!");\n    }\n}`,
+  javascript: `console.log("Hello, Quantum JavaScript (Node.js)!");`
 };
 
-const languageOptions = [
-  { id: 'python', label: 'Python', tag: 'Py' },
-  { id: 'cpp', label: 'C++', tag: 'C+' },
-  { id: 'java', label: 'Java', tag: 'Jv' }
-];
-
-function detectLanguageFromFileName(fileName) {
+function detectLanguage(fileName) {
   const lower = fileName.toLowerCase();
   if (lower.endsWith('.py')) return 'python';
   if (lower.endsWith('.java')) return 'java';
-  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.c') || lower.endsWith('.h')) return 'cpp';
-  return null;
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
+  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.c') || lower.endsWith('.h') || lower.endsWith('.hpp')) return 'cpp';
+  return 'cpp';
 }
 
 function App() {
+  // User Profile State (persisted in localStorage)
+  const [user, setUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem('quantum_user');
+      return saved ? JSON.parse(saved) : { name: 'Ravindran', email: DEFAULT_EMAIL, bio: 'Competitive programmer' };
+    } catch (_) {
+      return { name: 'Ravindran', email: DEFAULT_EMAIL, bio: 'Competitive programmer' };
+    }
+  });
+
+  // Settings State
+  const [settings, setSettings] = useState(() => {
+    try {
+      const saved = localStorage.getItem('quantum_settings');
+      return saved ? JSON.parse(saved) : {
+        fontSize: 14,
+        tabSpaces: 4,
+        wordWrap: 'off',
+        minimap: false,
+        cppStandard: 'c++17',
+        optLevel: '-O0'
+      };
+    } catch (_) {
+      return { fontSize: 14, tabSpaces: 4, wordWrap: 'off', minimap: false, cppStandard: 'c++17', optLevel: '-O0' };
+    }
+  });
+
+  // Theme State
+  const [theme, setTheme] = useState(() => {
+    return localStorage.getItem('quantum_theme') || 'light';
+  });
+
+  // Current View: 'ide' or 'auth' (Dedicated login & history portal page)
+  const [currentView, setCurrentView] = useState('ide');
+
+  // Project Files State
+  const [projectFiles, setProjectFiles] = useState([
+    { name: 'main.cpp', language: 'cpp', content: defaultCode.cpp },
+    { name: 'main.py', language: 'python', content: defaultCode.python },
+    { name: 'Main.java', language: 'java', content: defaultCode.java }
+  ]);
+  const [activeFileName, setActiveFileName] = useState('main.cpp');
+  const [openTabs, setOpenTabs] = useState(['main.cpp']);
+  const [closedTabsHistory, setClosedTabsHistory] = useState([]);
   const [language, setLanguage] = useState('cpp');
-  const [code, setCode] = useState(defaultCode.cpp);
+  const [folders, setFolders] = useState([]);
+  
+  // Editor Code State
+  const codeRef = useRef(defaultCode.cpp);
+  const editorRef = useRef(null);
+  const isDirtyRef = useRef(false);
+
+  // Status Info
+  const [cursorPos, setCursorPos] = useState({ line: 7, col: 1 });
+  const [isSaved, setIsSaved] = useState(true);
+  const [isSidebarVisible, setIsSidebarVisible] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [toastMessage, setToastMessage] = useState('');
+
+  // Console State
+  const [activeConsoleTab, setActiveConsoleTab] = useState('input');
+  const [consoleSize, setConsoleSize] = useState('normal'); // 'collapsed', 'normal', 'expanded'
   const [input, setInput] = useState('');
   const [output, setOutput] = useState('');
-  const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState('');
-  const [latencyMs, setLatencyMs] = useState(null);
+  const [isRunning, setIsRunning] = useState(false);
+  const [executionStats, setExecutionStats] = useState('');
+  const runRequestIdRef = useRef(0);
 
-  // Auth & Project State
-  const [userEmail, setUserEmail] = useState('');
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [showLoginModal, setShowLoginModal] = useState(false);
-  const [isRegistering, setIsRegistering] = useState(false);
-  const [userPassword, setUserPassword] = useState('');
-  const [authError, setAuthError] = useState('');
-
-  const [projectFiles, setProjectFiles] = useState([]);
-  const [activeFileName, setActiveFileName] = useState('');
-  const [sidebarSearch, setSidebarSearch] = useState('');
-
-  const [workspacePath, setWorkspacePath] = useState('');
-  const [recentOpenedFiles, setRecentOpenedFiles] = useState([]);
-  const [recentCompiledFiles, setRecentCompiledFiles] = useState([]);
-  const [showNewFileModal, setShowNewFileModal] = useState(false);
-  const [newFileName, setNewFileName] = useState('');
-  const [newFileLanguage, setNewFileLanguage] = useState('python');
-  const [newFileError, setNewFileError] = useState('');
-
-  // UI Panels Layout Dimensions
-  const [sidebarWidth, setSidebarWidth] = useState(260);
-  const [bottomPanelHeight, setBottomPanelHeight] = useState(300);
-  const [inputSplitPercent, setInputSplitPercent] = useState(50);
-
-  // Tabs States
-  const [activeSidebarTab, setActiveSidebarTab] = useState('explorer'); // explorer, search, extensions
-  const [openTabs, setOpenTabs] = useState(['main.cpp']);
-  const [sidebarVisible, setSidebarVisible] = useState(true);
-  const [memoryMb, setMemoryMb] = useState(4.2);
-
-  const toggleSidebarTab = (tab) => {
-    if (activeSidebarTab === tab) {
-      setSidebarVisible(!sidebarVisible);
-    } else {
-      setActiveSidebarTab(tab);
-      setSidebarVisible(true);
-    }
-  };
-
-  const handleCreateNewFile = () => {
-    setNewFileName('');
-    setNewFileError('');
-    setNewFileLanguage(language);
-    setShowNewFileModal(true);
-  };
-
-  const handleConfirmCreateNewFile = async () => {
-    const trimmed = newFileName.trim();
-    if (!trimmed) {
-      setNewFileError('File name is required');
-      return;
-    }
-
-    const invalidCharRegex = /[<>:"\/\\|?*\x00-\x1F]/;
-    if (invalidCharRegex.test(trimmed)) {
-      setNewFileError('File name contains invalid characters');
-      return;
-    }
-
-    let extension = '.py';
-    if (newFileLanguage === 'cpp') extension = '.cpp';
-    else if (newFileLanguage === 'java') extension = '.java';
-
-    let finalName = trimmed;
-    if (!trimmed.toLowerCase().endsWith(extension)) {
-      finalName = trimmed + extension;
-    }
-
-    if (projectFiles.some(f => f.name.toLowerCase() === finalName.toLowerCase())) {
-      setNewFileError('A file with this name already exists.');
-      return;
-    }
-
-    const initialContent = defaultCode[newFileLanguage] || '';
-    const newFile = {
-      name: finalName,
-      language: newFileLanguage,
-      content: initialContent
-    };
-
-    if (isLoggedIn && userEmail) {
-      try {
-        await axios.post(`${BACKEND_URL}/api/project-files/save`, {
-          email: userEmail,
-          name: finalName,
-          content: initialContent
-        });
-        
-        setProjectFiles(prev => {
-          const updated = [...prev, { ...newFile, updated_at: new Date().toISOString() }];
-          return updated;
-        });
-        
-        setShowNewFileModal(false);
-        setNewFileName('');
-        setTimeout(() => handleOpenProjectFile(newFile), 50);
-      } catch (err) {
-        console.error(err);
-        setNewFileError('Failed to create file on server.');
-      }
-    } else {
-      setProjectFiles(prev => {
-        const updated = [...prev, newFile];
-        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-        return updated;
-      });
-      setShowNewFileModal(false);
-      setNewFileName('');
-      setTimeout(() => handleOpenProjectFile(newFile), 50);
-    }
-  };
-
-  const handleRenameProjectFile = async (oldName, e) => {
-    if (e) e.stopPropagation();
-    const newName = window.prompt(`Rename "${oldName}" to:`, oldName);
-    if (!newName) return;
-    const trimmed = newName.trim();
-    if (!trimmed || trimmed === oldName) return;
-
-    const invalidCharRegex = /[<>:"\/\\|?*\x00-\x1F]/;
-    if (invalidCharRegex.test(trimmed)) {
-      alert('File name contains invalid characters.');
-      return;
-    }
-
-    const oldExt = oldName.split('.').pop();
-    let finalName = trimmed;
-    if (!trimmed.toLowerCase().endsWith(`.${oldExt}`)) {
-      finalName = trimmed + `.${oldExt}`;
-    }
-
-    if (projectFiles.some(f => f.name.toLowerCase() === finalName.toLowerCase())) {
-      alert('A file with this name already exists.');
-      return;
-    }
-
-    if (isLoggedIn && userEmail) {
-      try {
-        await axios.post(`${BACKEND_URL}/api/project-files/rename`, {
-          email: userEmail,
-          oldName,
-          newName: finalName
-        });
-
-        setProjectFiles(prev => {
-          return prev.map(f => f.name === oldName ? { ...f, name: finalName, updated_at: new Date().toISOString() } : f);
-        });
-
-        const nextTabs = openTabs.map(t => t === oldName ? finalName : t);
-        setOpenTabs(nextTabs);
-        if (activeFileName === oldName) {
-          setActiveFileName(finalName);
-        }
-
-        const nextOpened = recentOpenedFiles.map(t => t === oldName ? finalName : t);
-        const nextCompiled = recentCompiledFiles.map(t => t === oldName ? finalName : t);
-        setRecentOpenedFiles(nextOpened);
-        setRecentCompiledFiles(nextCompiled);
-
-        axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
-          email: userEmail,
-          state: {
-            lastOpenedFile: activeFileName === oldName ? finalName : activeFileName,
-            openTabs: nextTabs,
-            recentOpenedFiles: nextOpened,
-            recentCompiledFiles: nextCompiled
-          }
-        }).catch(console.error);
-
-      } catch (err) {
-        console.error(err);
-        alert(err.response?.data?.error || 'Failed to rename file.');
-      }
-    } else {
-      setProjectFiles(prev => {
-        const updated = prev.map(f => f.name === oldName ? { ...f, name: finalName } : f);
-        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-        return updated;
-      });
-
-      const nextTabs = openTabs.map(t => t === oldName ? finalName : t);
-      setOpenTabs(nextTabs);
-      if (activeFileName === oldName) {
-        setActiveFileName(finalName);
-      }
-      const nextOpened = recentOpenedFiles.map(t => t === oldName ? finalName : t);
-      const nextCompiled = recentCompiledFiles.map(t => t === oldName ? finalName : t);
-      setRecentOpenedFiles(nextOpened);
-      setRecentCompiledFiles(nextCompiled);
-      localStorage.setItem('quantum_local_opened', JSON.stringify(nextOpened));
-      localStorage.setItem('quantum_local_compiled', JSON.stringify(nextCompiled));
-      localStorage.setItem('quantum_local_tabs', JSON.stringify(nextTabs));
-      localStorage.setItem('quantum_local_active', activeFileName === oldName ? finalName : activeFileName);
-    }
-  };
-
-  const handleForceSave = async (fileName, currentCode) => {
-    if (!fileName) return;
-    setProjectFiles(prev => {
-      const updated = prev.map(f => f.name === fileName ? { ...f, content: currentCode } : f);
-      if (!isLoggedIn) {
-        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-      }
-      return updated;
-    });
-
-    if (isLoggedIn && userEmail) {
-      setSaveStatus('saving');
-      try {
-        await axios.post(`${BACKEND_URL}/api/project-files/save`, {
-          email: userEmail,
-          name: fileName,
-          content: currentCode
-        });
-        setSaveStatus('success');
-      } catch (err) {
-        console.error("Force save error", err);
-        setSaveStatus('failed');
-      }
-    }
-  };
-
-  const handleOpenWorkspaceFolder = async () => {
-    if (!isLoggedIn || !userEmail) return;
-    try {
-      await axios.post(`${BACKEND_URL}/api/workspace/open`, { email: userEmail });
-    } catch (err) {
-      console.error(err);
-      alert('Failed to open workspace folder.');
-    }
-  };
-
-  const handleClearWorkspace = async () => {
-    if (!isLoggedIn || !userEmail) return;
-    const confirmClear = window.confirm("WARNING: Are you sure you want to CLEAR the workspace? This will permanently delete ALL files in your folder on the server.");
-    if (!confirmClear) return;
-
-    try {
-      await axios.delete(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}`);
-      
-      setProjectFiles([]);
-      setActiveFileName('');
-      setCode('');
-      setOpenTabs([]);
-      setRecentOpenedFiles([]);
-      setRecentCompiledFiles([]);
-
-      await axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
-        email: userEmail,
-        state: {
-          lastOpenedFile: '',
-          openTabs: [],
-          recentOpenedFiles: [],
-          recentCompiledFiles: []
-        }
-      });
-      alert('Workspace cleared successfully.');
-    } catch (err) {
-      console.error(err);
-      alert('Failed to clear workspace.');
-    }
-  };
-
-  const handleClearLocalFiles = () => {
-    const confirmClear = window.confirm("Are you sure you want to clear all your local browser files?");
-    if (!confirmClear) return;
-    
-    localStorage.removeItem('quantum_local_files');
-    localStorage.removeItem('quantum_local_opened');
-    localStorage.removeItem('quantum_local_compiled');
-    localStorage.removeItem('quantum_local_active');
-    localStorage.removeItem('quantum_local_tabs');
-    
-    setProjectFiles([]);
-    setActiveFileName('');
-    setCode('');
-    setOpenTabs([]);
-    setRecentOpenedFiles([]);
-    setRecentCompiledFiles([]);
-    alert('Local browser files cleared.');
-  };
-
-  const updateCompiledHistory = (fileName) => {
-    if (!fileName) return;
-    setRecentCompiledFiles(prev => {
-      const filtered = prev.filter(f => f !== fileName);
-      const updated = [fileName, ...filtered].slice(0, 5);
-      if (!isLoggedIn) {
-        localStorage.setItem('quantum_local_compiled', JSON.stringify(updated));
-      } else {
-        axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
-          email: userEmail,
-          state: {
-            lastOpenedFile: activeFileName,
-            openTabs,
-            recentOpenedFiles,
-            recentCompiledFiles: updated
-          }
-        }).catch(err => console.error(err));
-      }
-      return updated;
-    });
-  };
-
-  const formatModifiedTime = (timeStr) => {
-    if (!timeStr) return '';
-    const date = new Date(timeStr);
-    if (isNaN(date.getTime())) return '';
-    
-    const now = new Date();
-    const diffMs = now - date;
-    const diffMins = Math.floor(diffMs / 60000);
-    const diffHours = Math.floor(diffMins / 60);
-    
-    if (diffMins < 1) return 'Just now';
-    if (diffMins < 60) return `${diffMins}m ago`;
-    if (diffHours < 24) return `${diffHours}h ago`;
-    
-    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
-  };
-
-  const getFileIcon = (name) => {
-    const ext = name.split('.').pop().toLowerCase();
-    switch (ext) {
-      case 'cpp':
-      case 'cc':
-      case 'c':
-      case 'h':
-        return (
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#00599C" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-            <text x="7" y="18" fill="#00599C" fontSize="8" fontWeight="bold" fontFamily="sans-serif">C+</text>
-          </svg>
-        );
-      case 'py':
-        return (
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3776AB" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-            <text x="7" y="18" fill="#3776AB" fontSize="8" fontWeight="bold" fontFamily="sans-serif">PY</text>
-          </svg>
-        );
-      case 'java':
-        return (
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f89820" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-            <text x="7" y="18" fill="#f89820" fontSize="8" fontWeight="bold" fontFamily="sans-serif">JV</text>
-          </svg>
-        );
-      default:
-        return (
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '8px', flexShrink: 0 }}>
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-          </svg>
-        );
-    }
-  };
-
-  useEffect(() => {
-    const handleBeforeUnload = () => {
-      if (isLoggedIn && userEmail && activeFileName && code !== undefined) {
-        const url = `${BACKEND_URL}/api/project-files/save`;
-        const payload = JSON.stringify({
-          email: userEmail,
-          name: activeFileName,
-          content: code
-        });
-        fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload,
-          keepalive: true
-        });
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [isLoggedIn, userEmail, activeFileName, code]);
-  const [activeTerminalTab, setActiveTerminalTab] = useState('console'); // console, debug, problems
-  const [aiPanelOpen, setAiPanelOpen] = useState(false);
-  const [bottomPanelCollapsed, setBottomPanelCollapsed] = useState(false);
-
-  // AI assistant chat messages
-  const [aiMessages, setAiMessages] = useState([
-    { role: 'bot', content: 'Hello! I am Quantum Bot. I can explain compilation errors or help write code. Ask me anything, or run code to check for compiler errors!' }
-  ]);
-  const [aiInput, setAiInput] = useState('');
-  const [aiLoading, setAiLoading] = useState(false);
-
-  // Compilation Error Highlights details
-  const [compilationErrorLine, setCompilationErrorLine] = useState(null);
-  const [compilationErrorCol, setCompilationErrorCol] = useState(null);
-  const [compilationErrorMsg, setCompilationErrorMsg] = useState('');
-  const [debugInfo, setDebugInfo] = useState(null);
-
-  // Mock Git & Debug states
-  const [gitCommitMsg, setGitCommitMsg] = useState('');
-  const [gitCommitted, setGitCommitted] = useState(false);
-  const [debuggerRunning, setDebuggerRunning] = useState(false);
-  const [installedExtensions, setInstalledExtensions] = useState(['qwen', 'linter']);
-
-  // Sidebar File Search states
-  const [fileSearchQuery, setFileSearchQuery] = useState('');
-  const [fileSearchResults, setFileSearchResults] = useState([]);
-
-  // Dropdown States
-  const [showLanguageMenu, setShowLanguageMenu] = useState(false);
+  // Modals & Panels Visibility
   const [showProfileMenu, setShowProfileMenu] = useState(false);
-  const [saveStatus, setSaveStatus] = useState('');
-  const [showHistory, setShowHistory] = useState(false);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
+  const [showEditProfile, setShowEditProfile] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState('editor');
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [showAbout, setShowAbout] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  
+  // File Dialogs Visibility
+  const [showNewFileDialog, setShowNewFileDialog] = useState(false);
+  const [showNewFolderDialog, setShowNewFolderDialog] = useState(false);
+  const [renamingFileName, setRenamingFileName] = useState(null);
 
-  const fileInputRef = useRef(null);
-  const languageMenuRef = useRef(null);
-  const profileMenuRef = useRef(null);
-  const bottomPanelRef = useRef(null);
-  const abortControllerRef = useRef(null);
+  // Share & Debug States
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [shareUrl, setShareUrl] = useState('');
+  const [isGeneratingShare, setIsGeneratingShare] = useState(false);
+  const [showDebugModal, setShowDebugModal] = useState(false);
+  const [isDebugLoading, setIsDebugLoading] = useState(false);
+  const [diagnosticResult, setDiagnosticResult] = useState(null);
 
-  // Monaco editor refs
-  const editorRef = useRef(null);
-  const monacoRef = useRef(null);
-  const decorationsRef = useRef([]);
-
-  useEffect(() => {
-    const savedEmail = localStorage.getItem('userEmail');
-    const savedIsLoggedIn = localStorage.getItem('isLoggedIn');
-    if (savedEmail && savedIsLoggedIn === 'true') {
-      setUserEmail(savedEmail);
-      setIsLoggedIn(true);
-    }
-
-    const handleOutsideClick = (event) => {
-      if (languageMenuRef.current && !languageMenuRef.current.contains(event.target)) setShowLanguageMenu(false);
-      if (profileMenuRef.current && !profileMenuRef.current.contains(event.target)) setShowProfileMenu(false);
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  // Toast Helper
+  const showToast = useCallback((msg) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(''), 2800);
   }, []);
 
-  const handleLanguageChange = (newLanguage) => {
-    setShowLanguageMenu(false);
-    const defaultName = newLanguage === 'cpp' ? 'main.cpp' : newLanguage === 'python' ? 'main.py' : 'Main.java';
-    
-    const existing = projectFiles.find(f => f.name === defaultName);
-    if (existing) {
-      handleOpenProjectFile(existing);
-    } else {
-      setActiveFileName(defaultName);
-      setLanguage(newLanguage);
-      setCode(defaultCode[newLanguage]);
-      setOutput('');
-      setError('');
-      setLatencyMs(null);
-      setCompilationErrorLine(null);
-      updateErrorDecoration(null);
-      
-      const newFile = { name: defaultName, language: newLanguage, content: defaultCode[newLanguage] };
-      const updatedFiles = [...projectFiles, newFile];
-      setProjectFiles(updatedFiles);
-      if (!isLoggedIn) {
-        localStorage.setItem('quantum_local_files', JSON.stringify(updatedFiles));
-      }
-      if (!openTabs.includes(defaultName)) {
-        setOpenTabs([...openTabs, defaultName]);
-      }
-    }
-  };
-
+  // Sync theme with DOM document element
   useEffect(() => {
-    const loadWorkspace = async () => {
-      if (!isLoggedIn || !userEmail) {
-        const stored = localStorage.getItem('quantum_local_files');
-        let files = [];
-        if (stored) {
-          try { files = JSON.parse(stored); } catch (e) { console.error(e); }
-        }
-        if (!files || files.length === 0) {
-          files = [
-            { name: 'main.cpp', language: 'cpp', content: defaultCode.cpp },
-            { name: 'main.py', language: 'python', content: defaultCode.python },
-            { name: 'Main.java', language: 'java', content: defaultCode.java }
-          ];
-          localStorage.setItem('quantum_local_files', JSON.stringify(files));
-        }
-        setProjectFiles(files);
-        setWorkspacePath('Browser Local Storage');
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('quantum_theme', theme);
+  }, [theme]);
 
-        const localOpened = JSON.parse(localStorage.getItem('quantum_local_opened') || '[]');
-        const localCompiled = JSON.parse(localStorage.getItem('quantum_local_compiled') || '[]');
-        setRecentOpenedFiles(localOpened);
-        setRecentCompiledFiles(localCompiled);
+  // Sync user profile to localStorage
+  useEffect(() => {
+    localStorage.setItem('quantum_user', JSON.stringify(user));
+  }, [user]);
 
-        const localTabs = JSON.parse(localStorage.getItem('quantum_local_tabs') || '[]');
-        const localActive = localStorage.getItem('quantum_local_active') || '';
+  // Sync settings to localStorage
+  useEffect(() => {
+    localStorage.setItem('quantum_settings', JSON.stringify(settings));
+  }, [settings]);
 
-        if (files.length > 0) {
-          const nextActive = files.some(f => f.name === localActive) ? localActive : files[0].name;
-          const activeFile = files.find(f => f.name === nextActive) || files[0];
-          setActiveFileName(nextActive);
-          setLanguage(activeFile.language || detectLanguageFromFileName(nextActive) || 'cpp');
-          setCode(activeFile.content);
-          setOpenTabs(localTabs.length > 0 ? localTabs.filter(t => files.some(f => f.name === t)) : [nextActive]);
+  // Load project files from Backend on mount & handle ?share=ID URL query
+  useEffect(() => {
+    const initWorkspace = async () => {
+      // 1. Check for shared project in URL query
+      const urlParams = new URLSearchParams(window.location.search);
+      const shareId = urlParams.get('share');
+      if (shareId) {
+        try {
+          const res = await axios.get(`${BACKEND_URL}/api/share/${shareId}`);
+          if (res.data?.success && res.data.project) {
+            const p = res.data.project;
+            const ext = p.language === 'cpp' ? 'cpp' : p.language === 'python' ? 'py' : p.language === 'javascript' ? 'js' : 'java';
+            const sharedFileName = `shared_${p.language}.${ext}`;
+            const sharedFile = { name: sharedFileName, language: p.language, content: p.code };
+            setProjectFiles(prev => [sharedFile, ...prev.filter(f => f.name !== sharedFileName)]);
+            setActiveFileName(sharedFileName);
+            setLanguage(p.language);
+            setInput(p.input || '');
+            codeRef.current = p.code;
+            setOpenTabs([sharedFileName]);
+            showToast(`Loaded shared project: ${p.title || shareId}`);
+            return;
+          }
+        } catch (e) {
+          console.error('Failed to load shared project:', e);
         }
-        return;
       }
 
+      // 2. Fetch files from backend user workspace
       try {
-        const fileResponse = await axios.get(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}`);
-        const files = Array.isArray(fileResponse.data.files) ? fileResponse.data.files : [];
-        setProjectFiles(files);
-        if (fileResponse.data.workspacePath) {
-          setWorkspacePath(fileResponse.data.workspacePath);
-        }
-
-        const stateResponse = await axios.get(`${BACKEND_URL}/api/workspace/state/${encodeURIComponent(userEmail)}`);
-        const wState = stateResponse.data || {};
-        
-        const restoredOpened = Array.isArray(wState.recentOpenedFiles) ? wState.recentOpenedFiles : [];
-        const restoredCompiled = Array.isArray(wState.recentCompiledFiles) ? wState.recentCompiledFiles : [];
-        setRecentOpenedFiles(restoredOpened);
-        setRecentCompiledFiles(restoredCompiled);
-
-        let restoredActive = wState.lastOpenedFile || '';
-        let restoredTabs = Array.isArray(wState.openTabs) ? wState.openTabs : [];
-
-        restoredTabs = restoredTabs.filter(tab => files.some(f => f.name === tab));
-        if (restoredActive && !files.some(f => f.name === restoredActive)) {
-          restoredActive = '';
-        }
-
-        if (files.length > 0) {
-          if (!restoredActive) {
-            restoredActive = files[0].name;
-          }
-          if (restoredTabs.length === 0) {
-            restoredTabs = [restoredActive];
-          }
-
-          const activeFile = files.find(f => f.name === restoredActive) || files[0];
-          setActiveFileName(restoredActive);
-          setLanguage(activeFile.language || detectLanguageFromFileName(restoredActive) || 'cpp');
-          setCode(activeFile.content);
-          setOpenTabs(restoredTabs);
-        } else {
-          setActiveFileName('');
-          setCode('');
-          setOpenTabs([]);
+        const response = await axios.get(`${BACKEND_URL}/api/project-files/${encodeURIComponent(user.email)}`);
+        if (response.data?.files && response.data.files.length > 0) {
+          setProjectFiles(response.data.files);
+          const firstFile = response.data.files[0];
+          setActiveFileName(firstFile.name);
+          setLanguage(firstFile.language || detectLanguage(firstFile.name));
+          setOpenTabs([firstFile.name]);
+          codeRef.current = firstFile.content || '';
         }
       } catch (err) {
-        console.error("Failed to load user workspace:", err);
+        console.warn('Backend workspace fetch notice: using starter files.');
       }
     };
 
-    loadWorkspace();
-  }, [isLoggedIn, userEmail]);
+    initWorkspace();
+  }, [user.email, showToast]);
 
-  const handleFilesUploadClick = () => {
-    if (fileInputRef.current) fileInputRef.current.click();
-  };
+  // Monaco editor configuration & mount
+  const handleEditorDidMount = (editor, monaco) => {
+    editorRef.current = editor;
 
-  const handleFilesSelected = async (event) => {
-    const selectedFiles = Array.from(event.target.files || []);
-    if (selectedFiles.length === 0) return;
-
-    const nextFiles = await Promise.all(selectedFiles.map(async file => ({
-      name: file.name,
-      language: detectLanguageFromFileName(file.name) || language,
-      content: await file.text()
-    })));
-
-    if (isLoggedIn && userEmail) {
-      try {
-        await Promise.all(nextFiles.map(file => axios.post(`${BACKEND_URL}/api/project-files/save`, {
-          email: userEmail, name: file.name, language: file.language, content: file.content
-        })));
-        setProjectFiles(prev => {
-          const nonOverridden = prev.filter(p => !nextFiles.some(n => n.name === p.name));
-          return [...nonOverridden, ...nextFiles];
-        });
-        const updatedTabs = [...openTabs];
-        nextFiles.forEach(n => {
-          if (!updatedTabs.includes(n.name)) updatedTabs.push(n.name);
-        });
-        setOpenTabs(updatedTabs);
-        if (nextFiles[0]) {
-          setActiveFileName(nextFiles[0].name);
-          setLanguage(nextFiles[0].language);
-          setCode(nextFiles[0].content);
-        }
-      } catch (err) { console.error('Failed to save uploaded files:', err); }
-    } else {
-      setProjectFiles(prev => {
-        const nonOverridden = prev.filter(p => !nextFiles.some(n => n.name === p.name));
-        const updated = [...nonOverridden, ...nextFiles];
-        localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-        return updated;
+    // Track cursor position
+    editor.onDidChangeCursorPosition((e) => {
+      setCursorPos({
+        line: e.position.lineNumber,
+        col: e.position.column
       });
-      const updatedTabs = [...openTabs];
-      nextFiles.forEach(n => {
-        if (!updatedTabs.includes(n.name)) updatedTabs.push(n.name);
-      });
-      setOpenTabs(updatedTabs);
-      if (nextFiles[0]) {
-        setActiveFileName(nextFiles[0].name);
-        setLanguage(nextFiles[0].language);
-        setCode(nextFiles[0].content);
+    });
+
+    // Define themes
+    monaco.editor.defineTheme('quantum-light', {
+      base: 'vs',
+      inherit: true,
+      rules: [
+        { token: 'keyword', foreground: '0000ff' },
+        { token: 'string', foreground: 'a31515' },
+        { token: 'comment', foreground: '008000', fontStyle: 'italic' },
+        { token: 'number', foreground: '098658' }
+      ],
+      colors: {
+        'editor.background': '#ffffff',
+        'editor.lineHighlightBackground': '#f8fafc',
+        'editorLineNumber.foreground': '#94a3b8',
+        'editorLineNumber.activeForeground': '#2563eb'
       }
-    }
-    event.target.value = '';
+    });
+
+    monaco.editor.setTheme(theme === 'dark' ? 'vs-dark' : 'quantum-light');
   };
 
-  function handleOpenProjectFile(file) {
-    if (activeFileName && code !== undefined) {
-      handleForceSave(activeFileName, code);
+  // Update theme in Monaco when theme state changes
+  useEffect(() => {
+    if (editorRef.current && window.monaco) {
+      window.monaco.editor.setTheme(theme === 'dark' ? 'vs-dark' : 'quantum-light');
+    }
+  }, [theme]);
+
+  // Handle editor text change (lightweight - prevents whole app re-renders)
+  const handleEditorChange = (value) => {
+    codeRef.current = value || '';
+    if (isDirtyRef.current === false) {
+      isDirtyRef.current = true;
+      setIsSaved(false);
+    }
+  };
+
+  // Explicit Save File to Disk & Database with Versioning
+  const saveCurrentFile = useCallback(async () => {
+    if (!activeFileName) return;
+    const contentToSave = codeRef.current;
+    
+    // Update local state
+    setProjectFiles(prev => prev.map(f => f.name === activeFileName ? { ...f, content: contentToSave } : f));
+    isDirtyRef.current = false;
+    setIsSaved(true);
+
+    // Persist to backend physical workspace & SQLite DB
+    try {
+      await axios.post(`${BACKEND_URL}/api/project-files/save`, {
+        email: user.email,
+        name: activeFileName,
+        content: contentToSave
+      });
+      showToast(`Saved ${activeFileName}`);
+    } catch (e) {
+      console.warn('Backend save notice: saved locally in state.');
+    }
+  }, [activeFileName, user.email, showToast]);
+
+  // Open file
+  const openFile = (file) => {
+    if (isDirtyRef.current && activeFileName) {
+      // Autosave current active file content before switching
+      const prevName = activeFileName;
+      const prevContent = codeRef.current;
+      setProjectFiles(prev => prev.map(f => f.name === prevName ? { ...f, content: prevContent } : f));
+      axios.post(`${BACKEND_URL}/api/project-files/save`, {
+        email: user.email,
+        name: prevName,
+        content: prevContent
+      }).catch(() => {});
     }
 
     setActiveFileName(file.name);
-    const fileLang = file.language || detectLanguageFromFileName(file.name) || language;
-    setLanguage(fileLang);
-    setCode(file.content !== undefined ? file.content : (defaultCode[fileLang] || ''));
-    setOutput('');
-    setError('');
-    
-    updateErrorDecoration(null);
-    setCompilationErrorLine(null);
+    const lang = file.language || detectLanguage(file.name);
+    setLanguage(lang);
+    codeRef.current = file.content || '';
+    isDirtyRef.current = false;
+    setIsSaved(true);
 
-    let nextTabs = openTabs;
+    if (editorRef.current) {
+      editorRef.current.setValue(file.content || '');
+    }
+
     if (!openTabs.includes(file.name)) {
-      nextTabs = [...openTabs, file.name];
-      setOpenTabs(nextTabs);
+      setOpenTabs(prev => [...prev, file.name]);
     }
+  };
 
-    setRecentOpenedFiles(prev => {
-      const filtered = prev.filter(f => f !== file.name);
-      const updated = [file.name, ...filtered].slice(0, 5);
-      if (!isLoggedIn) {
-        localStorage.setItem('quantum_local_opened', JSON.stringify(updated));
-        localStorage.setItem('quantum_local_active', file.name);
-        localStorage.setItem('quantum_local_tabs', JSON.stringify(nextTabs));
-      } else {
-        axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
-          email: userEmail,
-          state: {
-            lastOpenedFile: file.name,
-            openTabs: nextTabs,
-            recentOpenedFiles: updated,
-            recentCompiledFiles
-          }
-        }).catch(err => console.error(err));
-      }
-      return updated;
-    });
-  }
+  // Close tab
+  const closeTab = (fileName, e) => {
+    if (e) e.stopPropagation();
+    const newTabs = openTabs.filter(t => t !== fileName);
+    setOpenTabs(newTabs);
+    setClosedTabsHistory(prev => [fileName, ...prev.filter(f => f !== fileName)].slice(0, 10));
 
-  const handleCloseTab = (fileName, e) => {
-    e.stopPropagation();
-    const remaining = openTabs.filter(t => t !== fileName);
-    setOpenTabs(remaining);
-
-    let nextActive = activeFileName;
     if (activeFileName === fileName) {
-      if (remaining.length > 0) {
-        nextActive = remaining[remaining.length - 1];
-        setActiveFileName(nextActive);
-        
-        const file = projectFiles.find(f => f.name === nextActive);
-        if (file) {
-          setLanguage(file.language || detectLanguageFromFileName(file.name) || language);
-          setCode(file.content);
-        } else {
-          const nextLang = detectLanguageFromFileName(nextActive) || language;
-          setLanguage(nextLang);
-          setCode(defaultCode[nextLang]);
-        }
+      if (newTabs.length > 0) {
+        const nextFile = projectFiles.find(f => f.name === newTabs[newTabs.length - 1]);
+        if (nextFile) openFile(nextFile);
       } else {
-        nextActive = '';
         setActiveFileName('');
-        setCode('');
+        codeRef.current = '';
+        if (editorRef.current) editorRef.current.setValue('');
       }
     }
-
-    if (isLoggedIn) {
-      axios.post(`${BACKEND_URL}/api/workspace/state/save`, {
-        email: userEmail,
-        state: {
-          lastOpenedFile: nextActive,
-          openTabs: remaining,
-          recentOpenedFiles,
-          recentCompiledFiles
-        }
-      }).catch(err => console.error(err));
-    } else {
-      localStorage.setItem('quantum_local_tabs', JSON.stringify(remaining));
-      localStorage.setItem('quantum_local_active', nextActive);
-    }
   };
 
-  const handleDeleteProjectFile = async (fileName, e) => {
-    e.stopPropagation();
-    const confirmDelete = window.confirm(`Are you sure you want to delete "${fileName}"?`);
-    if (!confirmDelete) return;
-
-    if (isLoggedIn && userEmail) {
-      try {
-        await axios.delete(`${BACKEND_URL}/api/project-files/${encodeURIComponent(userEmail)}/${encodeURIComponent(fileName)}`);
-        setProjectFiles(prev => prev.filter(f => f.name !== fileName));
-        handleCloseTab(fileName, e);
-        
-        const nextOpened = recentOpenedFiles.filter(f => f !== fileName);
-        const nextCompiled = recentCompiledFiles.filter(f => f !== fileName);
-        setRecentOpenedFiles(nextOpened);
-        setRecentCompiledFiles(nextCompiled);
-      } catch (err) { console.error('Failed to delete file', err); }
-    } else {
-      const updated = projectFiles.filter(f => f.name !== fileName);
-      setProjectFiles(updated);
-      localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-      handleCloseTab(fileName, e);
-
-      const nextOpened = recentOpenedFiles.filter(f => f !== fileName);
-      const nextCompiled = recentCompiledFiles.filter(f => f !== fileName);
-      setRecentOpenedFiles(nextOpened);
-      setRecentCompiledFiles(nextCompiled);
-      localStorage.setItem('quantum_local_opened', JSON.stringify(nextOpened));
-      localStorage.setItem('quantum_local_compiled', JSON.stringify(nextCompiled));
+  // Reopen last closed tab (Ctrl+Shift+T)
+  const reopenClosedTab = useCallback(() => {
+    if (closedTabsHistory.length === 0) {
+      showToast('No recently closed tabs');
+      return;
     }
+    const [tabToReopen, ...rest] = closedTabsHistory;
+    setClosedTabsHistory(rest);
+    const targetFile = projectFiles.find(f => f.name === tabToReopen);
+    if (targetFile) {
+      openFile(targetFile);
+      showToast(`Reopened ${tabToReopen}`);
+    }
+  }, [closedTabsHistory, projectFiles, showToast]);
+
+  // Create new file (via dialog)
+  const handleCreateFile = (trimmed) => {
+    const lang = detectLanguage(trimmed);
+    const starter = defaultCode[lang] || `// ${trimmed}\n`;
+    const newFile = { name: trimmed, language: lang, content: starter };
+
+    setProjectFiles(prev => [...prev, newFile]);
+    openFile(newFile);
+
+    // Save to backend database & disk
+    axios.post(`${BACKEND_URL}/api/project-files/save`, {
+      email: user.email,
+      name: trimmed,
+      content: starter
+    }).catch(() => {});
+
+    showToast(`Created ${trimmed}`);
   };
 
-  const handleEditorChange = (value) => {
-    const nextCode = value || '';
-    setCode(nextCode);
+  // Upload file from computer
+  const handleUploadFile = (fileName, content, size) => {
+    const lang = detectLanguage(fileName);
+    const uploaded = { name: fileName, language: lang, content };
 
-    updateErrorDecoration(null);
-    setCompilationErrorLine(null);
-    setCompilationErrorCol(null);
-    setCompilationErrorMsg('');
-    setDebugInfo(null);
+    setProjectFiles(prev => {
+      const filtered = prev.filter(f => f.name.toLowerCase() !== fileName.toLowerCase());
+      return [...filtered, uploaded];
+    });
 
-    if (activeFileName) {
-      setProjectFiles(prevFiles => {
-        const updated = prevFiles.map(f => f.name === activeFileName ? { ...f, content: nextCode } : f);
-        if (!isLoggedIn) {
-          localStorage.setItem('quantum_local_files', JSON.stringify(updated));
-        }
-        return updated;
+    openFile(uploaded);
+
+    // Save file and record in import_history
+    axios.post(`${BACKEND_URL}/api/project-files/save`, {
+      email: user.email,
+      name: fileName,
+      content
+    }).catch(() => {});
+
+    axios.post(`${BACKEND_URL}/api/import-history`, {
+      email: user.email,
+      filename: fileName,
+      importSource: 'Local Upload',
+      status: 'completed',
+      fileSize: size || content.length
+    }).catch(() => {});
+
+    showToast(`Imported ${fileName}`);
+  };
+
+  // Create new folder
+  const handleCreateFolder = (folderName) => {
+    setFolders(prev => [...prev, { name: folderName, expanded: true }]);
+    showToast(`Folder "${folderName}" created`);
+  };
+
+  const toggleFolder = (folderName) => {
+    setFolders(prev => prev.map(f => f.name === folderName ? { ...f, expanded: !f.expanded } : f));
+  };
+
+  // Delete file
+  const deleteFile = async (fileName) => {
+    if (projectFiles.length <= 1) {
+      alert("Cannot delete the only remaining file in the project.");
+      return;
+    }
+
+    const confirm = window.confirm(`Are you sure you want to delete ${fileName}?`);
+    if (!confirm) return;
+
+    setProjectFiles(prev => prev.filter(f => f.name !== fileName));
+    if (openTabs.includes(fileName)) {
+      closeTab(fileName);
+    }
+
+    try {
+      await axios.delete(`${BACKEND_URL}/api/project-files/${encodeURIComponent(user.email)}/${encodeURIComponent(fileName)}`);
+    } catch (e) {}
+
+    showToast(`Deleted ${fileName}`);
+  };
+
+  // Rename file
+  const handleRenameFile = async (oldName, newName) => {
+    const lang = detectLanguage(newName);
+    setProjectFiles(prev => prev.map(f => f.name === oldName ? { ...f, name: newName, language: lang } : f));
+    setOpenTabs(prev => prev.map(t => t === oldName ? newName : t));
+
+    if (activeFileName === oldName) {
+      setActiveFileName(newName);
+      setLanguage(lang);
+    }
+
+    try {
+      await axios.post(`${BACKEND_URL}/api/project-files/rename`, {
+        email: user.email,
+        oldName,
+        newName
       });
+    } catch (e) {}
 
-      if (isLoggedIn && userEmail) {
-        setSaveStatus('saving');
-        
-        if (window.saveTimer) clearTimeout(window.saveTimer);
-        window.saveTimer = setTimeout(() => {
-          axios.post(`${BACKEND_URL}/api/project-files/save`, {
-            email: userEmail,
-            name: activeFileName,
-            content: nextCode
-          }).then(() => setSaveStatus('success'))
-            .catch(err => {
-              console.error("Autosave error", err);
-              setSaveStatus('failed');
-            });
-        }, 1000);
+    showToast(`Renamed to ${newName}`);
+  };
+
+  // Duplicate file
+  const duplicateFile = (fileName) => {
+    const orig = projectFiles.find(f => f.name === fileName);
+    if (!orig) return;
+
+    const parts = fileName.split('.');
+    const ext = parts.length > 1 ? '.' + parts.pop() : '';
+    const base = parts.join('.');
+    const copyName = `${base}_copy${ext}`;
+
+    const newFile = { name: copyName, language: orig.language, content: orig.content };
+    setProjectFiles(prev => [...prev, newFile]);
+    openFile(newFile);
+
+    axios.post(`${BACKEND_URL}/api/project-files/save`, {
+      email: user.email,
+      name: copyName,
+      content: orig.content
+    }).catch(() => {});
+
+    showToast(`Duplicated to ${copyName}`);
+  };
+
+  // Download file to desktop
+  const downloadFile = (file) => {
+    const blob = new Blob([file.content || ''], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = file.name;
+    link.click();
+    URL.revokeObjectURL(url);
+    showToast(`Downloaded ${file.name}`);
+  };
+
+  // Refresh files from backend
+  const refreshFiles = async () => {
+    try {
+      const response = await axios.get(`${BACKEND_URL}/api/project-files/${encodeURIComponent(user.email)}`);
+      if (response.data?.files) {
+        setProjectFiles(response.data.files);
+        showToast('Workspace files refreshed');
       }
+    } catch (e) {
+      showToast('Files up to date');
     }
   };
 
-  // Compiler Error Highlighting Parser
-  const parseCompilerError = (errorText) => {
-    if (!errorText) return null;
-    
-    // C++ compiler error main.cpp:5:10: error
-    const cppRegex = /:(\d+):(\d+): error/i;
-    const cppMatch = errorText.match(cppRegex);
-    if (cppMatch) {
-      return {
-        line: parseInt(cppMatch[1]),
-        col: parseInt(cppMatch[2]) || 1,
-        message: errorText
-      };
-    }
-
-    // Java compiler error Main.java:5: error
-    const javaRegex = /:(\d+): error/i;
-    const javaMatch = errorText.match(javaRegex);
-    if (javaMatch) {
-      return {
-        line: parseInt(javaMatch[1]),
-        col: 1,
-        message: errorText
-      };
-    }
-
-    // Python SyntaxError: File "<string>", line 4
-    const pyRegex = /File "<string>", line (\d+)/i;
-    const pyMatch = errorText.match(pyRegex);
-    if (pyMatch) {
-      return {
-        line: parseInt(pyMatch[1]),
-        col: 1,
-        message: errorText
-      };
-    }
-
-    // Fallback line search
-    const lineRegex = /line (\d+)/i;
-    const lineMatch = errorText.match(lineRegex);
-    if (lineMatch) {
-      return {
-        line: parseInt(lineMatch[1]),
-        col: 1,
-        message: errorText
-      };
-    }
-
-    return null;
+  // Change compiler language
+  const handleLanguageChange = (newLang) => {
+    setLanguage(newLang);
+    showToast(`Compiler set to ${newLang.toUpperCase()}`);
   };
 
-  const updateErrorDecoration = (line, col, msg) => {
-    if (!editorRef.current || !monacoRef.current) return;
-    const editor = editorRef.current;
-    const monaco = monacoRef.current;
-    const model = editor.getModel();
-
-    // Clear old decorations
-    monaco.editor.setModelMarkers(model, 'compiler', []);
-    if (decorationsRef.current && decorationsRef.current.length > 0) {
-      editor.deltaDecorations(decorationsRef.current, []);
-      decorationsRef.current = [];
-    }
-
-    if (!line) return;
-
-    // Set markers for red squiggly underlines
-    monaco.editor.setModelMarkers(model, 'compiler', [
-      {
-        startLineNumber: line,
-        startColumn: col || 1,
-        endLineNumber: line,
-        endColumn: col ? col + 10 : 100,
-        message: msg || 'Error during compilation',
-        severity: monaco.MarkerSeverity.Error
-      }
-    ]);
-
-    // Apply error line background highlight decoration
-    const newDecorations = editor.deltaDecorations([], [
-      {
-        range: new monaco.Range(line, 1, line, 1),
-        options: {
-          isWholeLine: true,
-          className: 'error-line-highlight',
-          glyphMarginClassName: 'error-glyph-margin'
-        }
-      }
-    ]);
-    decorationsRef.current = newDecorations;
-    editor.revealLineInCenter(line);
-  };
-
-  const handleEditorDidMount = (editor, monaco) => {
-    editorRef.current = editor;
-    monacoRef.current = monaco;
-  };
-
+  // Compile & Run execution
   const handleRun = async () => {
+    if (isRunning || !activeFileName) return;
+
     setIsRunning(true);
     setOutput('');
     setError('');
-    setLatencyMs(null);
-    setBottomPanelCollapsed(false);
-    
-    updateErrorDecoration(null);
-    setCompilationErrorLine(null);
-    setCompilationErrorCol(null);
-    setCompilationErrorMsg('');
-    setDebugInfo(null);
+    setExecutionStats('Compiling...');
 
-    if (activeFileName) {
-      await handleForceSave(activeFileName, code);
-      updateCompiledHistory(activeFileName);
-    }
+    // Save active file before execution
+    await saveCurrentFile();
 
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    abortControllerRef.current = new AbortController();
-
+    const currentRequestId = ++runRequestIdRef.current;
     const startTime = performance.now();
 
     try {
       const response = await axios.post(`${BACKEND_URL}/api/compile`, {
-        code,
+        code: codeRef.current,
         language,
         input,
-        email: isLoggedIn ? userEmail : undefined,
-        filename: isLoggedIn ? activeFileName : undefined
-      }, {
-        signal: abortControllerRef.current.signal
+        filename: activeFileName,
+        email: user.email
       });
 
-      const endTime = performance.now();
-      const currentLatency = Math.round(endTime - startTime);
-      setLatencyMs(currentLatency);
+      // Prevent race conditions
+      if (runRequestIdRef.current !== currentRequestId) return;
 
-      let baseMem = 4.2;
-      if (language === 'cpp') baseMem = 1.8 + Math.random() * 0.4;
-      else if (language === 'python') baseMem = 8.2 + Math.random() * 1.0;
-      else if (language === 'java') baseMem = 24.5 + Math.random() * 3.0;
-      setMemoryMb(parseFloat(baseMem.toFixed(1)));
+      const elapsedMs = Math.round(performance.now() - startTime);
 
       if (response.data.success) {
         setOutput(response.data.output || 'Execution completed with no output.');
-        
-        setDebugInfo({
-          status: 'SUCCESS',
-          latency: response.data.cached ? '0ms (Cached)' : `${Math.round(endTime - startTime)}ms`,
-          language: language.toUpperCase(),
-          cached: !!response.data.cached
-        });
-
-        if (isLoggedIn && userEmail) {
-          axios.post(`${BACKEND_URL}/api/history/save`, {
-            email: userEmail, language, code, input, output: response.data.output
-          }).catch(console.error);
-        }
+        setExecutionStats(`${elapsedMs}ms • Success`);
+        setActiveConsoleTab('input'); // Remain on split console
       } else {
-        const errMsg = response.data.error || 'Execution failed';
-        const rawOutput = response.data.output || '';
-        setError(errMsg);
-        setOutput(rawOutput);
-
-        // Parse compile/run error line
-        const errDetails = parseCompilerError(rawOutput || errMsg);
-        if (errDetails) {
-          setCompilationErrorLine(errDetails.line);
-          setCompilationErrorCol(errDetails.col);
-          setCompilationErrorMsg(errDetails.message);
-          updateErrorDecoration(errDetails.line, errDetails.col, errDetails.message);
-          
-          // Switch bottom tabs to problems
-          setActiveTerminalTab('problems');
-        }
-
-        setDebugInfo({
-          status: 'FAILED',
-          latency: `${Math.round(endTime - startTime)}ms`,
-          language: language.toUpperCase()
-        });
+        setError(response.data.error || 'Execution failed');
+        setOutput(response.data.output || '');
+        setExecutionStats(`${elapsedMs}ms • Error`);
+        setActiveConsoleTab('errors'); // Auto-switch to Errors tab on failure
       }
     } catch (err) {
-      if (axios.isCancel(err)) {
-        console.log('Request canceled');
-      } else {
-        setError('Failed to connect to server. Ensure backend is running.');
-        console.error(err);
-      }
+      if (runRequestIdRef.current !== currentRequestId) return;
+      const elapsedMs = Math.round(performance.now() - startTime);
+      setError(err.response?.data?.error || 'Failed to connect to execution engine. Ensure backend is running.');
+      setExecutionStats(`${elapsedMs}ms • Network Error`);
+      setActiveConsoleTab('errors');
     } finally {
-      setIsRunning(false);
+      if (runRequestIdRef.current === currentRequestId) {
+        setIsRunning(false);
+      }
     }
   };
 
-  // AI Assistant Chat Logic
-  const handleSendAiMessage = async () => {
-    if (!aiInput.trim()) return;
-    const userText = aiInput;
-    setAiInput('');
-    setAiLoading(true);
-
-    const userMsg = { role: 'user', content: userText };
-    const nextMessages = [...aiMessages, userMsg];
-    setAiMessages(nextMessages);
+  // Real Debug Diagnostics
+  const handleOpenDebug = async () => {
+    setShowDebugModal(true);
+    setIsDebugLoading(true);
+    setDiagnosticResult(null);
 
     try {
-      const response = await axios.post(`${BACKEND_URL}/api/ai/chat`, {
-        messages: nextMessages.filter(m => m.role !== 'error'),
-        code,
-        language
-      });
-
-      if (response.data.success) {
-        setAiMessages(prev => [...prev, { role: 'bot', content: response.data.message }]);
-      } else {
-        setAiMessages(prev => [...prev, { role: 'error', content: response.data.error || 'AI request failed' }]);
-      }
-    } catch (err) {
-      console.error(err);
-      setAiMessages(prev => [...prev, { role: 'error', content: 'Ollama is offline. Start the Ollama server and fetch the model.' }]);
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  const handleExplainError = async (errText) => {
-    const errorString = errText || compilationErrorMsg || error || output;
-    if (!errorString) return;
-
-    setAiPanelOpen(true);
-    setAiLoading(true);
-    
-    const userMsg = { role: 'user', content: `Explain compilation error: ${errorString.slice(0, 200)}...` };
-    setAiMessages(prev => [...prev, userMsg]);
-
-    try {
-      const response = await axios.post(`${BACKEND_URL}/api/ai/explain-error`, {
-        code,
+      const response = await axios.post(`${BACKEND_URL}/api/debug`, {
+        code: codeRef.current,
         language,
-        error: errorString
+        input,
+        filename: activeFileName
       });
-
-      if (response.data.success) {
-        setAiMessages(prev => [...prev, { role: 'bot', content: response.data.explanation }]);
-      } else {
-        setAiMessages(prev => [...prev, { role: 'error', content: response.data.error || 'Failed to explain error' }]);
-      }
+      setDiagnosticResult(response.data);
     } catch (err) {
-      console.error(err);
-      setAiMessages(prev => [...prev, { role: 'error', content: 'AI assistant is currently offline.' }]);
+      setDiagnosticResult({
+        success: false,
+        diagnostics: [],
+        summary: 'Failed to connect to diagnostic engine.',
+        raw: err.message
+      });
     } finally {
-      setAiLoading(false);
+      setIsDebugLoading(false);
     }
   };
 
-  const handleDebugClick = async () => {
-    setDebuggerRunning(true);
-    setAiPanelOpen(true);
-    setActiveTerminalTab('debug');
-    setBottomPanelCollapsed(false);
-
-    const codeError = compilationErrorMsg || error || output;
-    setAiLoading(true);
-    
-    let promptText = "";
-    if (codeError && !output.includes("success") && !output.includes("completed")) {
-      promptText = `Explain the following compilation/runtime error and suggest fixes:\n${codeError}`;
-    } else {
-      promptText = `Analyze this ${language} code for potential issues, syntax errors, or compiler optimizations, and suggest any improvements.`;
-    }
-
-    const userMsg = { role: 'user', content: promptText };
-    setAiMessages(prev => [...prev, userMsg]);
-
-    if (activeFileName) {
-      await handleForceSave(activeFileName, code);
-      updateCompiledHistory(activeFileName);
-    }
+  // Real Project Sharing
+  const handleShare = async () => {
+    setShowShareModal(true);
+    setIsGeneratingShare(true);
 
     try {
-      const response = await axios.post(`${BACKEND_URL}/api/ai/chat`, {
-        messages: [...aiMessages.filter(m => m.role !== 'error'), userMsg],
-        code,
-        language
+      const res = await axios.post(`${BACKEND_URL}/api/share`, {
+        title: activeFileName || 'Quantum Project',
+        language,
+        code: codeRef.current,
+        input
       });
 
-      if (response.data.success) {
-        setAiMessages(prev => [...prev, { role: 'bot', content: response.data.message }]);
+      if (res.data?.shareId) {
+        const fullShareUrl = `${window.location.origin}/?share=${res.data.shareId}`;
+        setShareUrl(fullShareUrl);
       } else {
-        setAiMessages(prev => [...prev, { role: 'error', content: response.data.error || 'AI request failed' }]);
+        setShareUrl(window.location.href);
       }
     } catch (err) {
-      console.error(err);
-      setAiMessages(prev => [...prev, { role: 'error', content: 'AI assistant is offline. Please make sure Ollama is running with qwen3.5:latest.' }]);
+      setShareUrl(window.location.href);
     } finally {
-      setAiLoading(false);
+      setIsGeneratingShare(false);
     }
   };
 
-  // Panel Resizing Listeners
-  const handleSidebarResize = (e) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = sidebarWidth;
+  // Toggle Fullscreen
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+      setIsFullscreen(true);
+    } else {
+      document.exitFullscreen().catch(() => {});
+      setIsFullscreen(false);
+    }
+  };
 
-    const doDrag = (mEvent) => {
-      const w = startWidth + (mEvent.clientX - startX);
-      if (w < 80) {
-        setSidebarVisible(false);
+  // Toggle Theme
+  const handleToggleTheme = () => {
+    const nextTheme = theme === 'light' ? 'dark' : 'light';
+    setTheme(nextTheme);
+    localStorage.setItem('quantum_theme', nextTheme);
+    showToast(`Theme changed to ${nextTheme.toUpperCase()}`);
+  };
+
+  // Robust restore code version from History Center or Auth Portal
+  const handleRestoreFromHistory = useCallback(async (restoredCode, restoredFilename) => {
+    if (!restoredCode) return;
+    const targetName = restoredFilename || activeFileName || 'main.cpp';
+    const lang = detectLanguage(targetName);
+
+    // 1. Update project files
+    setProjectFiles(prev => {
+      const exists = prev.some(f => f.name === targetName);
+      if (exists) {
+        return prev.map(f => f.name === targetName ? { ...f, content: restoredCode, language: lang } : f);
       } else {
-        setSidebarWidth(Math.max(160, Math.min(500, w)));
-        setSidebarVisible(true);
-      }
-    };
-    const stopDrag = () => {
-      document.removeEventListener('mousemove', doDrag);
-      document.removeEventListener('mouseup', stopDrag);
-    };
-    document.addEventListener('mousemove', doDrag);
-    document.addEventListener('mouseup', stopDrag);
-  };
-
-  const handleBottomPanelResize = (e) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const startHeight = bottomPanelHeight;
-
-    const doDrag = (mEvent) => {
-      const h = Math.max(100, Math.min(700, startHeight - (mEvent.clientY - startY)));
-      setBottomPanelHeight(h);
-    };
-    const stopDrag = () => {
-      document.removeEventListener('mousemove', doDrag);
-      document.removeEventListener('mouseup', stopDrag);
-    };
-    document.addEventListener('mousemove', doDrag);
-    document.addEventListener('mouseup', stopDrag);
-  };
-
-  const handleInputOutputResize = (e) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const containerW = bottomPanelRef.current ? bottomPanelRef.current.clientWidth : 800;
-    const startPercent = inputSplitPercent;
-
-    const doDrag = (mEvent) => {
-      const delta = ((mEvent.clientX - startX) / containerW) * 100;
-      const pct = Math.max(20, Math.min(80, startPercent + delta));
-      setInputSplitPercent(pct);
-    };
-    const stopDrag = () => {
-      document.removeEventListener('mousemove', doDrag);
-      document.removeEventListener('mouseup', stopDrag);
-    };
-    document.addEventListener('mousemove', doDrag);
-    document.addEventListener('mouseup', stopDrag);
-  };
-
-  // Sidebar File Searcher
-  const handleFileSearch = (val) => {
-    setFileSearchQuery(val);
-    if (!val.trim()) {
-      setFileSearchResults([]);
-      return;
-    }
-    const matches = [];
-    projectFiles.forEach(file => {
-      if (file.content) {
-        const lines = file.content.split('\n');
-        lines.forEach((line, index) => {
-          if (line.toLowerCase().includes(val.toLowerCase())) {
-            matches.push({
-              fileName: file.name,
-              lineNumber: index + 1,
-              text: line.trim()
-            });
-          }
-        });
+        return [...prev, { name: targetName, language: lang, content: restoredCode }];
       }
     });
-    setFileSearchResults(matches);
-  };
 
-  const handleLoginSubmit = async () => {
-    if (!userEmail.trim() || !userPassword.trim()) {
-      setAuthError('Email and password are required');
-      return;
+    // 2. Ensure tab is open and set as active
+    setOpenTabs(prev => prev.includes(targetName) ? prev : [...prev, targetName]);
+    setActiveFileName(targetName);
+    setLanguage(lang);
+
+    // 3. Update editor ref & code buffer
+    codeRef.current = restoredCode;
+    isDirtyRef.current = false;
+    setIsSaved(true);
+
+    if (editorRef.current) {
+      editorRef.current.setValue(restoredCode);
     }
+
+    // 4. Save restored version to physical workspace & SQLite DB
     try {
-      const endpoint = isRegistering ? '/api/auth/register' : '/api/auth/login';
-      const response = await axios.post(`${BACKEND_URL}${endpoint}`, { email: userEmail, password: userPassword });
-      if (response.data.success) {
-        setIsLoggedIn(true);
-        setShowLoginModal(false);
-        setAuthError('');
-        setUserPassword('');
-        localStorage.setItem('userEmail', userEmail);
-        localStorage.setItem('isLoggedIn', 'true');
-      }
-    } catch (err) {
-      setAuthError(err.response?.data?.message || 'Authentication failed');
+      await axios.post(`${BACKEND_URL}/api/project-files/save`, {
+        email: user.email,
+        name: targetName,
+        content: restoredCode
+      });
+      await axios.post(`${BACKEND_URL}/api/history/save`, {
+        email: user.email,
+        filename: targetName,
+        language: lang,
+        code: restoredCode,
+        message: 'Restored Version from History',
+        status: 'restored'
+      });
+    } catch (e) {
+      console.warn('Backend restore save notice:', e);
     }
-  };
 
-  const handleLogout = () => {
-    setShowProfileMenu(false);
-    setUserEmail('');
-    setIsLoggedIn(false);
-    setCode(defaultCode[language]);
-    setInput('');
-    setOutput('');
-    setError('');
-    setProjectFiles([]);
-    setActiveFileName('main.cpp');
-    setOpenTabs(['main.cpp']);
-    setRecentOpenedFiles([]);
-    setRecentCompiledFiles([]);
-    localStorage.removeItem('userEmail');
-    localStorage.removeItem('isLoggedIn');
-  };
+    showToast(`Restored ${targetName} to editor buffer`);
+  }, [activeFileName, user.email, showToast]);
 
-  const getMonacoLanguage = () => (language === 'cpp' ? 'cpp' : language);
-  const filteredFiles = projectFiles.filter((f) => f.name.toLowerCase().includes(sidebarSearch.toLowerCase()));
+  // Global Keyboard Shortcuts
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      // Ctrl+S / Cmd+S -> Save
+      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+        e.preventDefault();
+        saveCurrentFile();
+      }
+      // Ctrl+Enter / Cmd+Enter -> Run
+      else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        handleRun();
+      }
+      // Ctrl+Shift+T -> Reopen closed tab
+      else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 't' || e.key === 'T')) {
+        e.preventDefault();
+        reopenClosedTab();
+      }
+      // Ctrl+B -> Toggle Sidebar
+      else if ((e.ctrlKey || e.metaKey) && e.key === 'b') {
+        e.preventDefault();
+        setIsSidebarVisible(prev => !prev);
+      }
+      // Esc -> Close modals
+      else if (e.key === 'Escape') {
+        setShowProfileMenu(false);
+        setShowAuthModal(false);
+        setShowChangePasswordModal(false);
+        setShowEditProfile(false);
+        setShowSettings(false);
+        setShowShortcuts(false);
+        setShowHelp(false);
+        setShowAbout(false);
+        setShowHistoryModal(false);
+        setShowNewFileDialog(false);
+        setShowNewFolderDialog(false);
+        setRenamingFileName(null);
+        setShowShareModal(false);
+        setShowDebugModal(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [saveCurrentFile, reopenClosedTab]);
+
+  if (currentView === 'auth') {
+    return (
+      <AuthPage 
+        currentUser={user}
+        onLoginSuccess={(authedUser) => {
+          setUser(authedUser);
+          showToast(`Welcome back, ${authedUser.name}!`);
+        }}
+        onEnterWorkspace={() => setCurrentView('ide')}
+        currentTheme={theme}
+        onToggleTheme={handleToggleTheme}
+        onRestoreCodeToWorkspace={handleRestoreFromHistory}
+      />
+    );
+  }
 
   return (
-    <div className="ide-shell">
+    <div className={`ide-shell ${isFullscreen ? 'fullscreen' : ''} ${theme === 'dark' ? 'dark-theme' : ''}`} data-theme={theme}>
+      {/* Top Navigation */}
+      <TopBar 
+        language={language} 
+        setLanguage={handleLanguageChange} 
+        handleRun={handleRun} 
+        isRunning={isRunning} 
+        activeFileName={activeFileName}
+        onToggleSidebar={() => setIsSidebarVisible(!isSidebarVisible)}
+        onOpenSettings={(tab) => { setSettingsInitialTab(tab || 'editor'); setShowSettings(true); }}
+        onOpenDebug={handleOpenDebug}
+        onOpenHistory={() => setShowHistoryModal(true)}
+        onOpenAuthPortal={() => setCurrentView('auth')}
+        onShare={handleShare}
+        currentTheme={theme}
+        onToggleTheme={handleToggleTheme}
+        user={user}
+        onOpenEditProfile={() => setShowEditProfile(true)}
+        onOpenChangePassword={() => setShowChangePasswordModal(true)}
+        onOpenShortcuts={() => setShowShortcuts(true)}
+        onOpenHelp={() => setShowHelp(true)}
+        onOpenAbout={() => setShowAbout(true)}
+        onSignIn={() => setCurrentView('auth')}
+        onSignOut={() => {
+          setUser({ name: 'Guest Developer', email: 'guest@quantum.ide', bio: 'Guest account' });
+          showToast("Signed out. Switched to Guest account.");
+          setCurrentView('auth');
+        }}
+        showProfileMenu={showProfileMenu}
+        setShowProfileMenu={setShowProfileMenu}
+      />
       
-      {showNewFileModal && (
-        <div className="modal-overlay" onClick={() => setShowNewFileModal(false)}>
-          <div className="modal-content file-modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-close-wrapper">
-              <button className="ai-close-btn" onClick={() => setShowNewFileModal(false)} title="Close Dialog">✕</button>
-            </div>
-            <div className="login-header">
-              <div className="login-badge">CREATE ASSET</div>
-              <h2>NEW FILE CREATOR</h2>
-              <p className="login-subtitle">Specify name and compilation engine for your new code module</p>
-            </div>
-
-            {newFileError && <div className="auth-error-msg">{newFileError}</div>}
-
-            <div className="input-group">
-              <label className="input-label">FILE NAME</label>
-              <div className="input-wrapper">
-                <input 
-                  type="text" 
-                  placeholder="e.g. factorial, main, index" 
-                  value={newFileName} 
-                  onChange={e => {
-                    setNewFileName(e.target.value);
-                    setNewFileError('');
-                  }} 
-                  className="neon-input" 
-                  autoFocus 
-                  onKeyDown={e => e.key === 'Enter' && handleConfirmCreateNewFile()}
-                />
-              </div>
-            </div>
-
-            <div className="input-group">
-              <label className="input-label">COMPILATION LANGUAGE</label>
-              <div className="input-wrapper">
-                <select 
-                  value={newFileLanguage} 
-                  onChange={e => setNewFileLanguage(e.target.value)} 
-                  className="neon-input select-lang"
-                  style={{ width: '100%', padding: '10px', background: 'rgba(0,0,0,0.4)', color: 'var(--text-main)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
-                >
-                  <option value="cpp">C++ (appends .cpp)</option>
-                  <option value="python">Python (appends .py)</option>
-                  <option value="java">Java (appends .java)</option>
-                </select>
-              </div>
-            </div>
-
-            <button onClick={handleConfirmCreateNewFile} className="neon-btn secure-submit-btn" style={{ marginTop: '10px' }}>
-              CREATE FILE
-            </button>
-          </div>
-        </div>
-      )}
-
-      {showLoginModal && (
-        <div className="modal-overlay" onClick={() => setShowLoginModal(false)}>
-          <div className="modal-content" onClick={e => e.stopPropagation()}>
-            <div className="modal-close-wrapper">
-              <button className="ai-close-btn" onClick={() => setShowLoginModal(false)} title="Close Gateway">✕</button>
-            </div>
-            <div className="login-header">
-              <div className="login-badge">QUANTUM LINK</div>
-              <h2>SECURITY GATEWAY</h2>
-              <p className="login-subtitle">Connect your credentials to sync progress and workspace files</p>
-            </div>
-
-            <div className="login-tabs">
-              <button 
-                type="button" 
-                className={`login-tab-btn ${!isRegistering ? 'active' : ''}`} 
-                onClick={() => { setIsRegistering(false); setAuthError(''); }}
-              >
-                LOGIN
-              </button>
-              <button 
-                type="button" 
-                className={`login-tab-btn ${isRegistering ? 'active' : ''}`} 
-                onClick={() => { setIsRegistering(true); setAuthError(''); }}
-              >
-                REGISTER
-              </button>
-              <div className={`login-tab-slider ${isRegistering ? 'register' : 'login'}`}></div>
-            </div>
-
-            {authError && <div className="auth-error-msg">{authError}</div>}
-            
-            <div className="input-group">
-              <label className="input-label">EMAIL IDENTIFICATION</label>
-              <div className="input-wrapper">
-                <svg className="input-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-                <input type="email" placeholder="agent@quantum.net" value={userEmail} onChange={e => setUserEmail(e.target.value)} className="neon-input" autoFocus />
-              </div>
-            </div>
-            <div className="input-group">
-              <label className="input-label">SECURITY PASSKEY</label>
-              <div className="input-wrapper">
-                <svg className="input-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                <input type="password" placeholder="••••••••" value={userPassword} onChange={e => setUserPassword(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleLoginSubmit()} className="neon-input" />
-              </div>
-            </div>
-            
-            <button onClick={handleLoginSubmit} className="neon-btn secure-submit-btn">
-              {isRegistering ? 'INITIALIZE LINK' : 'AUTHENTICATE'}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {showHistory && <History userEmail={userEmail} onClose={() => setShowHistory(false)} onLoadCode={(item) => { setLanguage(item.language); setCode(item.code); setInput(item.input||''); setOutput(item.output||''); setShowHistory(false); }} />}
-
-      {/* TOPBAR */}
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="topbar-logo">
-            Quantum<span style={{ color: 'var(--accent)' }}>IDE</span>
-          </div>
-          <nav className="topbar-nav">
-            <button className="nav-link active">Project</button>
-          </nav>
-        </div>
-
-        <div className="topbar-pills">
-          <div className="status-pill runtime-pill">
-            <span className="status-dot success"></span>
-            <span>RUNTIME {latencyMs !== null ? `${latencyMs}ms` : '12ms'}</span>
-          </div>
-          <div className="status-pill memory-pill">
-            <span className="status-dot warning"></span>
-            <span>MEMORY {memoryMb}MB</span>
-          </div>
-        </div>
-
-        <div className="topbar-right">
-          <div className="topbar-actions">
-            <button className="run-btn" onClick={handleRun} disabled={isRunning}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-              {isRunning ? 'Running...' : 'Run'}
-            </button>
-            <button className={`debug-btn ${debuggerRunning ? 'active' : ''}`} onClick={handleDebugClick}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-              {debuggerRunning ? 'Stop Debug' : 'Debug'}
-            </button>
-          </div>
-
-          <div className="topbar-icons">
-            <div className="lang-trigger-wrap" ref={languageMenuRef}>
-              <button className={`icon-btn ${showLanguageMenu ? 'active' : ''}`} onClick={() => setShowLanguageMenu(!showLanguageMenu)} title="Language Selection">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-              </button>
-              {showLanguageMenu && (
-                <div className="lang-dropdown" style={{ right: 0, left: 'auto', top: 'calc(100% + 12px)' }}>
-                  {languageOptions.map(lang => (
-                    <button key={lang.id} className={`lang-item ${language === lang.id ? 'active' : ''}`} onClick={() => handleLanguageChange(lang.id)}>
-                      {lang.label} <span className="lang-tag">{lang.tag}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-            
-            <button className="icon-btn" onClick={() => toggleSidebarTab('settings')} title="IDE Settings">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            </button>
-            
-            <button className="icon-btn" onClick={() => { setActiveTerminalTab('problems'); setBottomPanelCollapsed(false); }} title="Problems Output">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-            </button>
-          </div>
-
-          <div className="profile-menu-wrap" ref={profileMenuRef}>
-            <button className="avatar-btn" onClick={() => { if(!isLoggedIn) setShowLoginModal(true); else setShowProfileMenu(!showProfileMenu); }} title="User Profile">
-              <img src="/user_avatar.png" alt="Avatar" className="avatar-img" />
-            </button>
-            {isLoggedIn && showProfileMenu && (
-              <div className="lang-dropdown" style={{right:0, left:'auto', width:'200px', top: 'calc(100% + 12px)'}}>
-                <div style={{padding:'10px', fontSize:'12px', color:'var(--accent)', borderBottom:'1px solid var(--border-subtle)', marginBottom:'5px'}}>{userEmail}</div>
-                <button className="lang-item" onClick={() => {setShowProfileMenu(false); setShowHistory(true);}}>HISTORY LOG</button>
-                <button className="lang-item" style={{color:'var(--danger)'}} onClick={handleLogout}>DISCONNECT</button>
-              </div>
-            )}
-          </div>
-        </div>
-      </header>
-
-      {/* BODY */}
+      {/* Main IDE Body */}
       <div className="ide-body">
-        
-        {/* ACTIVITY BAR */}
-        <div className="activity-bar">
-          <button className={`activity-btn ${activeSidebarTab === 'explorer' && sidebarVisible ? 'active' : ''}`} onClick={() => toggleSidebarTab('explorer')} title="Explorer">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2z"/></svg>
-          </button>
-          <button className={`activity-btn ${activeSidebarTab === 'search' && sidebarVisible ? 'active' : ''}`} onClick={() => toggleSidebarTab('search')} title="Search in Files">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </button>
-          <button className={`activity-btn ${activeSidebarTab === 'extensions' && sidebarVisible ? 'active' : ''}`} onClick={() => toggleSidebarTab('extensions')} title="Extensions">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-          </button>
-          
-          <button className={`activity-btn ${activeSidebarTab === 'settings' && sidebarVisible ? 'active' : ''}`} onClick={() => toggleSidebarTab('settings')} title="Settings">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          </button>
-          
-          <div className="activity-spacer" />
-          
-          <button className={`activity-btn ${aiPanelOpen ? 'active' : ''}`} onClick={() => setAiPanelOpen(!aiPanelOpen)} title="AI Chat Panel">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          </button>
-        </div>
-
-        {/* SIDEBAR PANEL */}
-        {sidebarVisible && (
-          <aside className="sidebar" style={{ width: `${sidebarWidth}px` }}>
-            
-            {activeSidebarTab === 'explorer' && (
-              <>
-                <div className="sidebar-search-wrap">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="sidebar-search-icon"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                  <input className="sidebar-search" type="text" placeholder="FILTER DIRECTORY..." value={sidebarSearch} onChange={e => setSidebarSearch(e.target.value)} />
-                </div>
-
-                <div className="sidebar-section" style={{ flex: '1 1 auto', overflowY: 'auto' }}>
-                  <div className="sidebar-section-header">
-                    <span>LOCAL FILES</span>
-                    <div style={{ display: 'flex', gap: '6px' }}>
-                      <button className="sidebar-icon-btn" onClick={handleCreateNewFile} title="New File">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                      </button>
-                      <button className="sidebar-icon-btn" onClick={handleFilesUploadClick} title="Upload Files">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 16V4M8 8l4-4 4 4"/><path d="M5 20h14"/></svg>
-                      </button>
-                      <button className="sidebar-icon-btn" onClick={() => setSidebarVisible(false)} title="Collapse Sidebar">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 18 9 12 15 6"/></svg>
-                      </button>
-                    </div>
-                  </div>
-                  <input ref={fileInputRef} type="file" accept=".py,.java,.cpp,.cc,.c,.h,.txt" multiple className="hidden-file-input" onChange={handleFilesSelected} />
-                  <ul className="file-list">
-                    {filteredFiles.length === 0 ? (
-                      <li style={{ padding: '8px 16px', fontSize: '12px', color: 'var(--text-muted)' }}>No files matched</li>
-                    ) : (
-                      filteredFiles.map(file => (
-                        <li key={file.name} className="file-item-row">
-                          <button className={`file-btn ${activeFileName === file.name ? 'active' : ''}`} onClick={() => handleOpenProjectFile(file)}>
-                            {getFileIcon(file.name)}
-                            <div className="file-info-col">
-                              <span className="file-name-text">{file.name}</span>
-                              <span className="file-meta-text">{formatModifiedTime(file.updated_at)}</span>
-                            </div>
-                          </button>
-                          <div className="file-action-buttons">
-                            <button className="file-action-btn rename" onClick={(e) => handleRenameProjectFile(file.name, e)} title="Rename File">
-                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                            </button>
-                            <button className="file-action-btn delete" onClick={(e) => handleDeleteProjectFile(file.name, e)} title="Delete File">✕</button>
-                          </div>
-                        </li>
-                      ))
-                    )}
-                  </ul>
-                </div>
-
-                <div className="sidebar-section history-sidebar-section animate-fade-in" style={{ flex: '0 0 auto', borderTop: '1px solid var(--border-subtle)', maxHeight: '250px', overflowY: 'auto' }}>
-                  <div className="sidebar-section-header" style={{ marginTop: '10px' }}>
-                    <span>RECENTLY OPENED</span>
-                  </div>
-                  <ul className="file-list history-list-sidebar" style={{ maxHeight: '90px', overflowY: 'auto' }}>
-                    {recentOpenedFiles.length === 0 ? (
-                      <li style={{ padding: '4px 16px', fontSize: '11px', color: 'var(--text-muted)' }}>No recent files</li>
-                    ) : (
-                      recentOpenedFiles.map(fileName => {
-                        const file = projectFiles.find(f => f.name === fileName);
-                        return (
-                          <li key={fileName} className="file-item-row">
-                            <button 
-                              className={`file-btn ${activeFileName === fileName ? 'active' : ''}`}
-                              onClick={() => {
-                                if (file) {
-                                  handleOpenProjectFile(file);
-                                } else {
-                                  alert(`File "${fileName}" not found in current workspace.`);
-                                }
-                              }}
-                            >
-                              {getFileIcon(fileName)}
-                              <span className="file-name-text">{fileName}</span>
-                            </button>
-                          </li>
-                        );
-                      })
-                    )}
-                  </ul>
-
-                  <div className="sidebar-section-header" style={{ marginTop: '8px' }}>
-                    <span>RECENTLY COMPILED</span>
-                  </div>
-                  <ul className="file-list history-list-sidebar" style={{ maxHeight: '90px', overflowY: 'auto' }}>
-                    {recentCompiledFiles.length === 0 ? (
-                      <li style={{ padding: '4px 16px', fontSize: '11px', color: 'var(--text-muted)' }}>No compiled files</li>
-                    ) : (
-                      recentCompiledFiles.map(fileName => {
-                        const file = projectFiles.find(f => f.name === fileName);
-                        return (
-                          <li key={fileName} className="file-item-row">
-                            <button 
-                              className={`file-btn ${activeFileName === fileName ? 'active' : ''}`}
-                              onClick={() => {
-                                if (file) {
-                                  handleOpenProjectFile(file);
-                                } else {
-                                  alert(`File "${fileName}" not found in current workspace.`);
-                                }
-                              }}
-                            >
-                              {getFileIcon(fileName)}
-                              <span className="file-name-text">{fileName}</span>
-                            </button>
-                          </li>
-                        );
-                      })
-                    )}
-                  </ul>
-                </div>
-              </>
-            )}
-
-            {activeSidebarTab === 'search' && (
-              <>
-                <div className="sidebar-panel-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>Search Content</span>
-                  <button className="sidebar-icon-btn" onClick={() => setSidebarVisible(false)} title="Collapse Sidebar">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 18 9 12 15 6"/></svg>
-                  </button>
-                </div>
-                <div className="sidebar-panel-content">
-                  <div className="search-input-wrap">
-                    <input className="neon-input" style={{ padding: '8px 12px', fontSize: '13px' }} type="text" placeholder="Search string..." value={fileSearchQuery} onChange={e => handleFileSearch(e.target.value)} />
-                  </div>
-                  <div className="search-results-list custom-scrollbar">
-                    {fileSearchResults.length === 0 ? (
-                      <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>No matches found</div>
-                    ) : (
-                      fileSearchResults.map((res, i) => (
-                        <div key={i} className="search-result-item" onClick={() => {
-                          const targetFile = projectFiles.find(f => f.name === res.fileName);
-                          if (targetFile) handleOpenProjectFile(targetFile);
-                          setTimeout(() => {
-                            if (editorRef.current) {
-                              editorRef.current.revealLineInCenter(res.lineNumber);
-                              editorRef.current.setPosition({ lineNumber: res.lineNumber, column: 1 });
-                              editorRef.current.focus();
-                            }
-                          }, 150);
-                        }}>
-                          <div className="search-result-file">{res.fileName}:{res.lineNumber}</div>
-                          <div className="search-result-line">"{res.text}"</div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {activeSidebarTab === 'extensions' && (
-              <>
-                <div className="sidebar-panel-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>Extensions</span>
-                  <button className="sidebar-icon-btn" onClick={() => setSidebarVisible(false)} title="Collapse Sidebar">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 18 9 12 15 6"/></svg>
-                  </button>
-                </div>
-                <div className="sidebar-panel-content">
-                  <div className="extension-card">
-                    <div className="extension-icon">AI</div>
-                    <div className="extension-details">
-                      <div className="extension-name">Qwen AI Copilot</div>
-                      <div className="extension-desc">Code completions via Ollama.</div>
-                    </div>
-                    <button className="extension-btn installed">Active</button>
-                  </div>
-                  <div className="extension-card">
-                    <div className="extension-icon">ERR</div>
-                    <div className="extension-details">
-                      <div className="extension-name">Quantum Linter</div>
-                      <div className="extension-desc">Monaco syntax highlighter.</div>
-                    </div>
-                    <button className="extension-btn installed">Active</button>
-                  </div>
-                  <div className="extension-card">
-                    <div className="extension-icon">GLS</div>
-                    <div className="extension-details">
-                      <div className="extension-name">Glassmorphism Pro</div>
-                      <div className="extension-desc">Premium styling system.</div>
-                    </div>
-                  <button className={`extension-btn ${installedExtensions.includes('glass') ? 'installed' : ''}`} onClick={() => {
-                    if (installedExtensions.includes('glass')) {
-                      setInstalledExtensions(installedExtensions.filter(e => e !== 'glass'));
-                    } else {
-                      setInstalledExtensions([...installedExtensions, 'glass']);
-                    }
-                  }}>{installedExtensions.includes('glass') ? 'Active' : 'Install'}</button>
-                </div>
-              </div>
-            </>
-          )}
-
-          {activeSidebarTab === 'settings' && (
-            <>
-              <div className="sidebar-panel-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>IDE Settings</span>
-                <button className="sidebar-icon-btn" onClick={() => setSidebarVisible(false)} title="Collapse Sidebar">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 18 9 12 15 6"/></svg>
-                </button>
-              </div>
-              <div className="sidebar-panel-content animate-fade-in">
-                <div className="settings-group">
-                  <div className="settings-label">Active Compiler Language</div>
-                  <select className="neon-input" style={{ padding: '6px', fontSize: '13px' }} value={language} onChange={e => handleLanguageChange(e.target.value)}>
-                    {languageOptions.map(l => (
-                      <option key={l.id} value={l.id}>{l.label}</option>
-                    ))}
-                  </select>
-                </div>
-                
-                <div className="settings-group">
-                  <div className="settings-label">Persistent Compiler Cache</div>
-                  <label className="checkbox-wrap">
-                    <input type="checkbox" checked={true} disabled />
-                    <span>Enabled (SQLite DB)</span>
-                  </label>
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-label">C++ Executable Compiler</div>
-                  <input className="neon-input" style={{ padding: '6px', fontSize: '12px' }} type="text" value="g++ (C++17 standard)" readOnly />
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-label">Python Interpreter Command</div>
-                  <input className="neon-input" style={{ padding: '6px', fontSize: '12px' }} type="text" value="python3" readOnly />
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-label">Ollama Chat Model</div>
-                  <input className="neon-input" style={{ padding: '6px', fontSize: '12px' }} type="text" value="qwen3.5:latest" readOnly />
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-label">Ollama API endpoint</div>
-                  <input className="neon-input" style={{ padding: '6px', fontSize: '12px' }} type="text" value="http://127.0.0.1:11434" readOnly />
-                </div>
-
-                <div className="settings-divider" style={{ margin: '15px 0', borderTop: '1px solid var(--border-subtle)' }} />
-                
-                <div className="settings-group">
-                  <div className="settings-label" style={{ color: 'var(--accent)', fontWeight: 'bold' }}>WORKSPACE SETTINGS</div>
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-label">Workspace Location</div>
-                  <input className="neon-input" style={{ padding: '6px', fontSize: '11px', fontFamily: 'monospace' }} type="text" value={workspacePath || 'Browser Local Storage'} readOnly title={workspacePath} />
-                </div>
-
-                {isLoggedIn ? (
-                  <div className="settings-group" style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
-                    <button 
-                      className="neon-btn" 
-                      style={{ flex: 1, padding: '6px 8px', fontSize: '11px' }} 
-                      onClick={handleOpenWorkspaceFolder}
-                    >
-                      OPEN FOLDER
-                    </button>
-                    <button 
-                      className="neon-btn btn-danger" 
-                      style={{ flex: 1, padding: '6px 8px', fontSize: '11px', background: 'rgba(239, 68, 68, 0.15)', borderColor: 'rgba(239, 68, 68, 0.4)', color: '#ef4444' }} 
-                      onClick={handleClearWorkspace}
-                    >
-                      CLEAR WORKSPACE
-                    </button>
-                  </div>
-                ) : (
-                  <div className="settings-group" style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
-                    <button 
-                      className="neon-btn btn-danger" 
-                      style={{ flex: 1, padding: '6px 8px', fontSize: '11px', background: 'rgba(239, 68, 68, 0.15)', borderColor: 'rgba(239, 68, 68, 0.4)', color: '#ef4444' }} 
-                      onClick={handleClearLocalFiles}
-                    >
-                      CLEAR LOCAL FILES
-                    </button>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-
-          </aside>
-        )}
-
-        {/* SIDEBAR RESIZER */}
-        {sidebarVisible && (
-          <div 
-            className="resizer-v" 
-            onMouseDown={handleSidebarResize} 
-            onDoubleClick={() => setSidebarVisible(false)} 
-            title="Double click to collapse"
+        {/* Left Sidebar Card */}
+        {isSidebarVisible && (
+          <Sidebar 
+            files={projectFiles}
+            activeFileName={activeFileName}
+            openFile={openFile}
+            onOpenNewFileModal={() => setShowNewFileDialog(true)}
+            onOpenNewFolderModal={() => setShowNewFolderDialog(true)}
+            onOpenRenameModal={(fn) => setRenamingFileName(fn)}
+            uploadFile={handleUploadFile}
+            deleteFile={deleteFile}
+            duplicateFile={duplicateFile}
+            downloadFile={downloadFile}
+            refreshFiles={refreshFiles}
+            folders={folders}
+            toggleFolder={toggleFolder}
+            recentFiles={projectFiles.slice(0, 3).map(f => f.name)}
           />
         )}
 
-        {/* EDITOR AREA */}
-        <div className="editor-main">
-          
-          {/* EDITOR TABS */}
-          <div className="editor-tabs">
-            {openTabs.map(tabName => (
-              <div key={tabName} className={`editor-tab ${activeFileName === tabName ? 'active' : ''}`} onClick={() => {
-                const targetFile = projectFiles.find(f => f.name === tabName);
-                if (targetFile) {
-                  handleOpenProjectFile(targetFile);
-                } else {
-                  setActiveFileName(tabName);
-                  const nextLang = detectLanguageFromFileName(tabName) || language;
-                  setLanguage(nextLang);
-                  setCode(defaultCode[nextLang]);
-                }
-              }}>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                <span style={{ fontSize: '12px' }}>{tabName}</span>
-                <button className="tab-close-btn" onClick={(e) => handleCloseTab(tabName, e)}>✕</button>
-              </div>
-            ))}
-          </div>
-
-          {/* MONACO EDITOR */}
-          <div className="editor-wrap">
-            <Editor
-              height="100%"
-              language={getMonacoLanguage()}
-              value={code}
-              onChange={handleEditorChange}
-              onMount={handleEditorDidMount}
-              theme="vs-dark"
-              options={{
-                fontSize: 15,
-                fontFamily: "'JetBrains Mono', monospace",
-                minimap: { enabled: false },
-                scrollBeyondLastLine: false,
-                padding: { top: 15 },
-                cursorBlinking: 'smooth',
-                cursorWidth: 3,
-                smoothScrolling: true,
-                lineNumbersMinChars: 3,
-                glyphMargin: true
-              }}
-            />
-          </div>
-
-          {/* HORIZONTAL RESIZER FOR TERMINAL */}
-          {!bottomPanelCollapsed && (
-            <div className="resizer-h" onMouseDown={handleBottomPanelResize} />
-          )}
-
-          {/* BOTTOM TERMINAL PANEL */}
-          <div className={`bottom-panel ${bottomPanelCollapsed ? 'collapsed' : ''}`} style={{ height: bottomPanelCollapsed ? '40px' : `${bottomPanelHeight}px` }}>
-            <div className="panel-tabs">
-              <button className={`panel-tab ${activeTerminalTab === 'console' ? 'active' : ''}`} onClick={() => {
-                setActiveTerminalTab('console');
-                setBottomPanelCollapsed(false);
-              }}>
-                Console & Input
-              </button>
-              <button className={`panel-tab ${activeTerminalTab === 'debug' ? 'active' : ''}`} onClick={() => {
-                setActiveTerminalTab('debug');
-                setBottomPanelCollapsed(false);
-              }}>
-                Debug Console
-              </button>
-              <button className={`panel-tab ${activeTerminalTab === 'problems' ? 'active' : ''}`} onClick={() => {
-                setActiveTerminalTab('problems');
-                setBottomPanelCollapsed(false);
-              }}>
-                Problems {compilationErrorLine ? '(1)' : '(0)'}
-              </button>
-              
-              <div className="panel-tabs-spacer" />
-              
-              <button className="panel-collapse-btn" onClick={() => setBottomPanelCollapsed(p => !p)}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={bottomPanelCollapsed ? 'rotated' : ''}><polyline points="18 15 12 9 6 15"/></svg>
-              </button>
-            </div>
-            
-            {!bottomPanelCollapsed && (
-              <div className="io-container" ref={bottomPanelRef}>
-                
-                {activeTerminalTab === 'console' && (
-                  <>
-                    {/* STDIN INPUT */}
-                    <div className="io-box" style={{ width: `${inputSplitPercent}%`, flexGrow: 0, flexShrink: 0 }}>
-                      <div className="io-header">
-                        <span>STDIN (INPUT)</span>
-                      </div>
-                      <textarea 
-                        className="io-textarea" 
-                        placeholder="Enter program input here..."
-                        value={input}
-                        onChange={(e) => setInput(e.target.value)}
-                        spellCheck="false"
-                      />
+        {/* Right Main Container */}
+        <div className="editor-main-container">
+          {/* Top Card: Editor */}
+          <div className="editor-card">
+            {/* Editor Header Bar */}
+            <div className="editor-header">
+              {/* Left: Tab List */}
+              <div className="editor-tabs-group">
+                {openTabs.map(tab => {
+                  const isActive = activeFileName === tab;
+                  return (
+                    <div 
+                      key={tab} 
+                      className={`editor-tab-item ${isActive ? 'active' : ''}`}
+                      onClick={() => {
+                        const file = projectFiles.find(f => f.name === tab);
+                        if (file) openFile(file);
+                      }}
+                      title={tab}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <polyline points="14 2 14 8 20 8" />
+                      </svg>
+                      <span className="tab-name">{tab}</span>
+                      {isActive && !isSaved && <span className="dirty-indicator" title="Unsaved changes">●</span>}
+                      <button 
+                        className="tab-close-btn" 
+                        onClick={(e) => closeTab(tab, e)}
+                        title="Close tab (Ctrl+W)"
+                      >
+                        ✕
+                      </button>
                     </div>
-                    
-                    {/* SPLIT RESIZER */}
-                    <div className="resizer-v" onMouseDown={handleInputOutputResize} />
+                  );
+                })}
 
-                    {/* STDOUT OUTPUT */}
-                    <div className="io-box" style={{ flex: 1 }}>
-                      <div className="io-header">
-                        <span>STDOUT (OUTPUT)</span>
-                        {error && <span style={{ color: 'var(--neon-red)', fontWeight: 'bold' }}>ERROR</span>}
-                      </div>
-                      <div className={`io-output-area ${error ? 'error' : output ? 'success' : ''}`}>
-                        {isRunning ? (
-                          <span className="running-text">AWAITING QUANTUM RESOLUTION...</span>
-                        ) : (
-                          output || (error ? error : "Ready for execution.")
-                        )}
-                      </div>
-                    </div>
-                  </>
-                )}
-
-                {activeTerminalTab === 'debug' && (
-                  <div className="debug-console-view custom-scrollbar">
-                    <table className="debug-detail-table">
-                      <tbody>
-                        <tr>
-                          <td className="debug-lbl">Execution Status</td>
-                          <td className="debug-val" style={{ color: debugInfo?.status === 'SUCCESS' ? 'var(--neon-green)' : 'var(--neon-red)' }}>
-                            {debugInfo?.status || 'IDLE'}
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="debug-lbl">Resolution Latency</td>
-                          <td className="debug-val" style={{ color: 'var(--neon-yellow)' }}>{debugInfo?.latency || 'N/A'}</td>
-                        </tr>
-                        <tr>
-                          <td className="debug-lbl">Target Engine</td>
-                          <td className="debug-val" style={{ color: 'var(--neon-cyan)' }}>{debugInfo?.language || 'N/A'}</td>
-                        </tr>
-                        <tr>
-                          <td className="debug-lbl">Persistence Cache</td>
-                          <td className="debug-val">{debugInfo?.cached ? 'HIT (SUB-MILLISECOND RES)' : 'MISS (PROCESS COMPILE)'}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {activeTerminalTab === 'problems' && (
-                  <div className="problems-view custom-scrollbar">
-                    {compilationErrorLine ? (
-                      <div className="problem-row">
-                        <span className="problem-icon error">Error</span>
-                        <div className="problem-info">
-                          <div className="problem-loc">{activeFileName || 'main.cpp'} [Line {compilationErrorLine}, Column {compilationErrorCol || 1}]</div>
-                          <div className="problem-msg">{compilationErrorMsg || error}</div>
-                        </div>
-                        <button className="problem-fix-btn" onClick={() => handleExplainError()}>Fix with AI</button>
-                      </div>
-                    ) : (
-                      <div className="problem-row success">
-                        <span className="problem-icon" style={{ background: 'rgba(0, 255, 102, 0.15)' }}>Success</span>
-                        <div className="problem-info">
-                          <div className="problem-msg" style={{ color: 'var(--neon-green)' }}>No compilation or execution problems detected.</div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
+                {/* New Tab Button */}
+                <button 
+                  className="editor-new-tab-btn" 
+                  onClick={() => setShowNewFileDialog(true)}
+                  title="Create New File"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <line x1="12" y1="5" x2="12" y2="19"/>
+                    <line x1="5" y1="12" x2="19" y2="12"/>
+                  </svg>
+                </button>
               </div>
-            )}
-          </div>
 
-          {/* FLOATING AI BUTTON - glows and turns into explain button when there is an error */}
-          {compilationErrorLine && (
-            <button className="floating-ai-btn animate-pulse-glow" onClick={() => handleExplainError()}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-              Explain Error
-            </button>
-          )}
-
-        </div>
-
-        {/* AI PANEL (RIGHT SIDEBAR) */}
-        {aiPanelOpen && (
-          <aside className="ai-panel">
-            <div className="sidebar-panel-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>AI Assistant (Qwen)</span>
-              <button onClick={() => setAiPanelOpen(false)} className="ai-close-btn" title="Close Chat">✕</button>
-            </div>
-            
-            <div className="ai-messages-container custom-scrollbar">
-              {aiMessages.map((msg, i) => (
-                <div key={i} className={`ai-message ${msg.role}`}>
-                  {msg.role === 'bot' && <div style={{ fontSize: '10px', color: 'var(--neon-cyan)', fontWeight: 'bold', marginBottom: '4px' }}>Quantum Bot</div>}
-                  {msg.role === 'user' && <div style={{ fontSize: '10px', color: 'var(--neon-magenta)', fontWeight: 'bold', marginBottom: '4px' }}>You</div>}
-                  <div style={{ whiteSpace: 'pre-wrap' }}>
-                    {msg.content}
-                  </div>
+              {/* Right: Editor Status & Actions */}
+              <div className="editor-meta-group">
+                {/* Saved / Unsaved Status Indicator */}
+                <div 
+                  className="editor-saved-indicator clickable" 
+                  onClick={saveCurrentFile}
+                  title="Click to save file (Ctrl+S)"
+                >
+                  {isSaved ? (
+                    <>
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="10" fill="var(--success-green)"/>
+                        <path d="m8.5 12.5 2.5 2.5 5-5" stroke="#ffffff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+                      </svg>
+                      <span>Saved</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="unsaved-badge">●</span>
+                      <span>Unsaved (Ctrl+S)</span>
+                    </>
+                  )}
                 </div>
-              ))}
-              {aiLoading && (
-                <div className="ai-message bot">
-                  <span className="running-text">Thinking...</span>
-                </div>
-              )}
+
+                {/* Line & Column */}
+                <span className="editor-stat-item">Ln {cursorPos.line}, Col {cursorPos.col}</span>
+
+                {/* Tab Size */}
+                <span className="editor-stat-item">Spaces: {settings.tabSpaces}</span>
+
+                {/* Encoding */}
+                <span className="editor-stat-item">UTF-8</span>
+
+                {/* Fullscreen Button */}
+                <button 
+                  className="editor-fullscreen-btn" 
+                  onClick={toggleFullscreen}
+                  title={isFullscreen ? 'Exit Fullscreen' : 'Toggle Fullscreen'}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+                  </svg>
+                </button>
+              </div>
             </div>
 
-            <div className="ai-input-wrap">
-              <input 
-                className="ai-input" 
-                type="text" 
-                placeholder="Ask Quantum Bot..." 
-                value={aiInput} 
-                onChange={e => setAiInput(e.target.value)} 
-                onKeyDown={e => e.key === 'Enter' && handleSendAiMessage()}
+            {/* Monaco Code Editor Area */}
+            <div className="editor-body">
+              <Editor
+                height="100%"
+                language={language === 'cpp' ? 'cpp' : language === 'javascript' ? 'javascript' : language}
+                defaultValue={codeRef.current}
+                onMount={handleEditorDidMount}
+                onChange={handleEditorChange}
+                theme={theme === 'dark' ? 'vs-dark' : 'quantum-light'}
+                options={{
+                  fontSize: settings.fontSize,
+                  tabSize: settings.tabSpaces,
+                  wordWrap: settings.wordWrap,
+                  minimap: { enabled: settings.minimap },
+                  fontFamily: "'JetBrains Mono', 'Consolas', monospace",
+                  scrollBeyondLastLine: false,
+                  padding: { top: 12 },
+                  cursorBlinking: 'smooth',
+                  cursorWidth: 2,
+                  smoothScrolling: true,
+                  lineNumbers: 'on',
+                  lineNumbersMinChars: 3,
+                  glyphMargin: false,
+                  folding: true,
+                  automaticLayout: true,
+                  renderLineHighlight: 'all',
+                  scrollbar: {
+                    verticalScrollbarSize: 8,
+                    horizontalScrollbarSize: 8
+                  }
+                }}
               />
-              <button className="ai-send-btn" onClick={handleSendAiMessage} title="Send Message">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-              </button>
             </div>
-          </aside>
-        )}
+          </div>
 
+          {/* Bottom Card: Split Console */}
+          <Console 
+            activeTab={activeConsoleTab}
+            setActiveTab={setActiveConsoleTab}
+            input={input}
+            setInput={setInput}
+            output={output}
+            error={error}
+            isRunning={isRunning}
+            clearConsole={() => { setOutput(''); setError(''); setInput(''); setExecutionStats(''); }}
+            clearInput={() => setInput('')}
+            clearOutput={() => setOutput('')}
+            clearErrors={() => setError('')}
+            executionStats={executionStats}
+            consoleSize={consoleSize}
+            setConsoleSize={setConsoleSize}
+          />
+        </div>
       </div>
+
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div className="toast-notification">
+          {toastMessage}
+        </div>
+      )}
+
+      {/* Auth Modal */}
+      {showAuthModal && (
+        <AuthModal 
+          onClose={() => setShowAuthModal(false)}
+          onAuthSuccess={(authedUser) => {
+            setUser(authedUser);
+            showToast(`Welcome back, ${authedUser.name}!`);
+          }}
+        />
+      )}
+
+      {/* Change Password Modal */}
+      {showChangePasswordModal && (
+        <ChangePasswordModal 
+          userEmail={user.email}
+          onClose={() => setShowChangePasswordModal(false)}
+          onSuccess={(msg) => showToast(msg)}
+        />
+      )}
+
+      {/* History & Code Comparison Center Modal */}
+      {showHistoryModal && (
+        <HistoryCenterModal 
+          userEmail={user.email}
+          activeFileName={activeFileName}
+          activeCode={codeRef.current}
+          onClose={() => setShowHistoryModal(false)}
+          onRestoreCode={handleRestoreFromHistory}
+          showToast={showToast}
+        />
+      )}
+
+      {/* New File Dialog */}
+      {showNewFileDialog && (
+        <NewFileDialog 
+          onClose={() => setShowNewFileDialog(false)}
+          onCreate={handleCreateFile}
+          existingFiles={projectFiles}
+        />
+      )}
+
+      {/* New Folder Dialog */}
+      {showNewFolderDialog && (
+        <NewFolderDialog 
+          onClose={() => setShowNewFolderDialog(false)}
+          onCreate={handleCreateFolder}
+          existingFolders={folders}
+        />
+      )}
+
+      {/* Rename File Dialog */}
+      {renamingFileName && (
+        <RenameFileDialog 
+          oldName={renamingFileName}
+          onClose={() => setRenamingFileName(null)}
+          onRename={handleRenameFile}
+          existingFiles={projectFiles}
+        />
+      )}
+
+      {/* Edit Profile Modal */}
+      {showEditProfile && (
+        <EditProfileModal 
+          user={user} 
+          onSave={async (updated) => { 
+            setUser(updated); 
+            try {
+              await axios.post(`${BACKEND_URL}/api/auth/profile`, {
+                email: updated.email,
+                name: updated.name,
+                bio: updated.bio
+              });
+            } catch (_) {}
+            showToast('Profile updated'); 
+          }} 
+          onClose={() => setShowEditProfile(false)} 
+        />
+      )}
+
+      {/* Settings Modal */}
+      {showSettings && (
+        <SettingsModal 
+          settings={settings}
+          initialTab={settingsInitialTab}
+          onUpdateSettings={(key, val) => setSettings(prev => ({ ...prev, [key]: val }))}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {/* Shortcuts Modal */}
+      {showShortcuts && (
+        <ShortcutsModal onClose={() => setShowShortcuts(false)} />
+      )}
+
+      {/* Help Modal */}
+      {showHelp && (
+        <HelpModal onClose={() => setShowHelp(false)} />
+      )}
+
+      {/* About Modal */}
+      {showAbout && (
+        <AboutModal onClose={() => setShowAbout(false)} />
+      )}
+
+      {/* Share Modal */}
+      {showShareModal && (
+        <ShareModal 
+          shareUrl={shareUrl}
+          isGenerating={isGeneratingShare}
+          onClose={() => setShowShareModal(false)}
+          onCopy={(url) => {
+            navigator.clipboard.writeText(url);
+            showToast('Share link copied to clipboard!');
+          }}
+        />
+      )}
+
+      {/* Debug Modal */}
+      {showDebugModal && (
+        <DebugModal 
+          diagnosticResult={diagnosticResult}
+          isLoading={isDebugLoading}
+          onClose={() => setShowDebugModal(false)}
+          onRunNow={handleRun}
+        />
+      )}
     </div>
   );
 }

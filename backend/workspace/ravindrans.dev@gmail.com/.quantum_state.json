@@ -1,11 +1,26 @@
 {
-  "lastOpenedFile": "demo.cpp",
+  "lastOpenedFile": "main.cpp",
   "openTabs": [
-    "Main.java",
-    "demo.cpp"
+    "2145B.cpp",
+    "main.cpp",
+    "2124B.cpp",
+    "2004B.cpp",
+    "1985C.cpp",
+    "prog1.cpp",
+    "prog2.cpp"
   ],
   "recentOpenedFiles": [
-    "demo.cpp"
+    "main.cpp",
+    "2124B.cpp",
+    "1985C.cpp",
+    "2004B.cpp",
+    "prog2.cpp"
   ],
-  "recentCompiledFiles": []
+  "recentCompiledFiles": [
+    "prog2.cpp",
+    "prog1.cpp",
+    "1985C.cpp",
+    "2004B.cpp",
+    "2124B.cpp"
+  ]
 }
