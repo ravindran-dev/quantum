@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
+import { auth } from '../firebase';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, updateProfile } from 'firebase/auth';
 
 const BACKEND_URL = 'http://localhost:5000';
 
@@ -28,12 +30,16 @@ export default function AuthPage({
 
   const activeEmail = currentUser?.email || email || 'developer@quantum.ide';
 
-  // Fetch account history logs from SQLite backend
+  // Fetch account history logs from backend (needs ID token)
   const fetchAccountHistory = async (targetEmail) => {
     if (!targetEmail) return;
     try {
       setHistoryLoading(true);
-      const res = await axios.get(`${BACKEND_URL}/api/history/${encodeURIComponent(targetEmail)}`);
+      const user = auth.currentUser;
+      const token = user ? await user.getIdToken() : '';
+      const res = await axios.get(`${BACKEND_URL}/api/history/${encodeURIComponent(targetEmail)}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
       setHistoryLogs(res.data.history || []);
     } catch (e) {
       console.warn('Failed to fetch history for email:', targetEmail);
@@ -54,25 +60,40 @@ export default function AuthPage({
     setSuccessMsg('');
     setLoading(true);
 
-    const endpoint = isRegister ? `${BACKEND_URL}/api/auth/register` : `${BACKEND_URL}/api/auth/login`;
-    const payload = isRegister 
-      ? { email: email.trim().toLowerCase(), password, name: name.trim() || 'Developer', bio: bio.trim() } 
-      : { email: email.trim().toLowerCase(), password };
-
     try {
-      const res = await axios.post(endpoint, payload);
-      if (res.data?.success && res.data.user) {
-        setSuccessMsg(isRegister ? 'Account created successfully! Entering workspace...' : 'Signed in successfully! Entering workspace...');
-        onLoginSuccess(res.data.user);
-        fetchAccountHistory(res.data.user.email);
-        setTimeout(() => {
-          onEnterWorkspace();
-        }, 800);
+      let userCredential;
+      if (isRegister) {
+        userCredential = await createUserWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+        await updateProfile(userCredential.user, { displayName: name.trim() || 'Developer' });
+        
+        // Optionally save user profile to backend Firestore via an API call here if needed
+        const token = await userCredential.user.getIdToken();
+        await axios.post(`${BACKEND_URL}/api/auth/profile`, {
+          email: userCredential.user.email,
+          name: name.trim() || 'Developer',
+          bio: bio.trim()
+        }, { headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+
+        setSuccessMsg('Account created successfully! Entering workspace...');
       } else {
-        setError(res.data?.message || 'Authentication failed. Please verify credentials.');
+        userCredential = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+        setSuccessMsg('Signed in successfully! Entering workspace...');
       }
+
+      const user = {
+        uid: userCredential.user.uid,
+        email: userCredential.user.email,
+        name: userCredential.user.displayName || 'Developer',
+        bio: ''
+      };
+
+      onLoginSuccess(user);
+      fetchAccountHistory(user.email);
+      setTimeout(() => {
+        onEnterWorkspace();
+      }, 800);
     } catch (err) {
-      setError(err.response?.data?.message || 'Server error. Please ensure the backend is running.');
+      setError(err.message || 'Authentication failed. Please verify credentials.');
     } finally {
       setLoading(false);
     }
@@ -402,7 +423,7 @@ export default function AuthPage({
                         type="button" 
                         className="btn-log-restore"
                         onClick={() => {
-                          onRestoreCodeToWorkspace(log.code, log.filename);
+                          onRestoreCodeToWorkspace(log.code, log.input, log.filename);
                           onEnterWorkspace();
                         }}
                         title="Restore this version into editor"

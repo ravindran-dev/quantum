@@ -5,8 +5,7 @@ const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
-const http = require('http');
+const { admin, db } = require('./firebaseAdmin');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -14,123 +13,23 @@ const PORT = process.env.PORT || 5000;
 // Middleware
 app.use(cors());
 app.use(bodyParser.json());
+// Middleware to verify Firebase Auth Token
+async function verifyFirebaseToken(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Unauthorized: Missing or invalid token' });
+  }
 
-// Initialize SQLite database
-const dbPath = path.join(__dirname, 'quantum_compiler.db');
-const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('synchronous = normal');
-db.pragma('temp_store = memory');
-
-// Create tables if they don't exist
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL UNIQUE,
-    password TEXT NOT NULL,
-    name TEXT DEFAULT 'Developer',
-    bio TEXT DEFAULT '',
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS projects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_email TEXT NOT NULL,
-    name TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS user_code (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL,
-    language TEXT NOT NULL,
-    code TEXT NOT NULL,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(email, language)
-  );
-
-  CREATE TABLE IF NOT EXISTS code_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL,
-    filename TEXT,
-    language TEXT NOT NULL,
-    code TEXT NOT NULL,
-    input TEXT,
-    output TEXT,
-    message TEXT DEFAULT 'Manual Snapshot',
-    status TEXT DEFAULT 'success',
-    execution_time_ms INTEGER DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS project_files (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    language TEXT NOT NULL,
-    content TEXT NOT NULL,
-    folder TEXT DEFAULT '',
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(email, filename)
-  );
-
-  CREATE TABLE IF NOT EXISTS import_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    import_source TEXT DEFAULT 'Upload',
-    status TEXT DEFAULT 'completed',
-    file_size INTEGER DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS code_comparison_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    v1_label TEXT,
-    v2_label TEXT,
-    diff_summary TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS run_cache (
-    key TEXT PRIMARY KEY,
-    success INTEGER NOT NULL,
-    output TEXT NOT NULL,
-    error TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS shared_projects (
-    id TEXT PRIMARY KEY,
-    title TEXT,
-    language TEXT NOT NULL,
-    code TEXT NOT NULL,
-    input TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-  CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_email);
-  CREATE INDEX IF NOT EXISTS idx_user_code ON user_code(email, language);
-  CREATE INDEX IF NOT EXISTS idx_history_email ON code_history(email, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_project_files_email ON project_files(email, updated_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_import_history_email ON import_history(email, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_run_cache_created ON run_cache(created_at);
-`);
-
-// Safe migrations for preexisting databases
-try { db.exec("ALTER TABLE users ADD COLUMN name TEXT DEFAULT 'Developer'"); } catch (_) {}
-try { db.exec("ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''"); } catch (_) {}
-try { db.exec("ALTER TABLE users ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP"); } catch (_) {}
-try { db.exec("ALTER TABLE code_history ADD COLUMN filename TEXT"); } catch (_) {}
-try { db.exec("ALTER TABLE code_history ADD COLUMN message TEXT DEFAULT 'Manual Snapshot'"); } catch (_) {}
-try { db.exec("ALTER TABLE code_history ADD COLUMN status TEXT DEFAULT 'success'"); } catch (_) {}
-try { db.exec("ALTER TABLE code_history ADD COLUMN execution_time_ms INTEGER DEFAULT 0"); } catch (_) {}
-try { db.exec("ALTER TABLE project_files ADD COLUMN folder TEXT DEFAULT ''"); } catch (_) {}
+  const idToken = authHeader.split('Bearer ')[1];
+  try {
+    const decodedToken = await admin.auth().verifyIdToken(idToken);
+    req.user = decodedToken; // contains uid, email, etc.
+    next();
+  } catch (error) {
+    console.error('Error verifying Firebase token:', error);
+    return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+  }
+}
 
 
 // Create temp directory for code execution
@@ -314,134 +213,21 @@ async function precompileHeaders() {
 // Call precompilation in background on startup
 setTimeout(precompileHeaders, 1000);
 
-// Helper function to hash password
-function hashPassword(password) {
-  return crypto.createHash('sha256').update(password).digest('hex');
-}
-
-// Register endpoint
-app.post('/api/auth/register', (req, res) => {
-  const { email, password, name = 'Developer' } = req.body;
-
-  if (!email || !password) {
-    return res.status(400).json({ success: false, message: 'Email and password are required' });
-  }
-
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(email.trim())) {
-    return res.status(400).json({ success: false, message: 'Invalid email address format' });
-  }
-
-  if (password.length < 4) {
-    return res.status(400).json({ success: false, message: 'Password must be at least 4 characters' });
-  }
-
-  try {
-    const hashedPassword = hashPassword(password);
-    const stmt = db.prepare('INSERT INTO users (email, password, name, bio) VALUES (?, ?, ?, ?)');
-    const result = stmt.run(email.trim(), hashedPassword, name.trim(), 'Competitive programmer & full-stack developer');
-    
-    // Auto-create default project for user
-    try {
-      db.prepare('INSERT INTO projects (user_email, name) VALUES (?, ?)').run(email.trim(), 'My First Project');
-    } catch (_) {}
-
-    res.json({ 
-      success: true, 
-      message: 'Registration successful',
-      user: {
-        id: result.lastInsertRowid,
-        email: email.trim(),
-        name: name.trim(),
-        bio: 'Competitive programmer & full-stack developer'
-      }
-    });
-  } catch (error) {
-    if (error.message.includes('UNIQUE constraint')) {
-      res.status(409).json({ success: false, message: 'An account with this email already exists' });
-    } else {
-      res.status(500).json({ success: false, message: 'Registration failed: ' + error.message });
-    }
-  }
-});
-
-// Login endpoint
-app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body;
-
-  if (!email || !password) {
-    return res.status(400).json({ success: false, message: 'Email and password are required' });
-  }
-
-  try {
-    const hashedPassword = hashPassword(password);
-    const stmt = db.prepare('SELECT id, email, name, bio, password FROM users WHERE email = ?');
-    const user = stmt.get(email.trim());
-
-    if (user && user.password === hashedPassword) {
-      res.json({ 
-        success: true, 
-        message: 'Login successful', 
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name || 'Developer',
-          bio: user.bio || ''
-        }
-      });
-    } else {
-      res.status(401).json({ success: false, message: 'Invalid email or password credentials' });
-    }
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Login failed: ' + error.message });
-  }
-});
-
 // Update Profile endpoint
-app.post('/api/auth/profile', (req, res) => {
-  const { email, name, bio } = req.body;
-  if (!email) {
-    return res.status(400).json({ success: false, message: 'Email is required' });
-  }
-
+app.post('/api/auth/profile', verifyFirebaseToken, async (req, res) => {
+  const { name, bio } = req.body;
   try {
-    db.prepare('UPDATE users SET name = ?, bio = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?')
-      .run(name ? name.trim() : 'Developer', bio ? bio.trim() : '', email.trim());
+    const userRef = db.collection('users').doc(req.user.uid).collection('profile').doc('data');
+    await userRef.set({ 
+      name: name ? name.trim() : 'Developer', 
+      bio: bio ? bio.trim() : '', 
+      email: req.user.email, 
+      updatedAt: new Date() 
+    }, { merge: true });
 
-    const user = db.prepare('SELECT id, email, name, bio FROM users WHERE email = ?').get(email.trim());
-    res.json({ success: true, message: 'Profile updated', user });
+    res.json({ success: true, message: 'Profile updated' });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Profile update failed: ' + error.message });
-  }
-});
-
-// Change Password endpoint
-app.post('/api/auth/change-password', (req, res) => {
-  const { email, currentPassword, newPassword } = req.body;
-  if (!email || !currentPassword || !newPassword) {
-    return res.status(400).json({ success: false, message: 'All fields are required' });
-  }
-
-  if (newPassword.length < 4) {
-    return res.status(400).json({ success: false, message: 'New password must be at least 4 characters' });
-  }
-
-  try {
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim());
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'User account not found' });
-    }
-
-    if (user.password !== hashPassword(currentPassword)) {
-      return res.status(401).json({ success: false, message: 'Current password does not match' });
-    }
-
-    db.prepare('UPDATE users SET password = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?')
-      .run(hashPassword(newPassword), email.trim());
-
-    res.json({ success: true, message: 'Password updated successfully' });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Failed to update password: ' + error.message });
   }
 });
 
@@ -487,7 +273,7 @@ setInterval(() => {
 }, 5 * 60 * 1000);
 
 // Save user code to database
-app.post('/api/code/save', (req, res) => {
+app.post('/api/code/save', verifyFirebaseToken, async (req, res) => {
   const { email, language, code } = req.body;
 
   if (!email || !language || !code) {
@@ -495,14 +281,15 @@ app.post('/api/code/save', (req, res) => {
   }
 
   try {
-    const stmt = db.prepare(`
-      INSERT INTO user_code (email, language, code, updated_at)
-      VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(email, language) 
-      DO UPDATE SET code = ?, updated_at = CURRENT_TIMESTAMP
-    `);
+    // Save to the user's default project 'user_code' collection
+    const codeRef = db.collection('users').doc(req.user.uid).collection('user_code').doc(language);
+    await codeRef.set({ 
+      email, 
+      language, 
+      code, 
+      updatedAt: new Date() 
+    });
     
-    stmt.run(email, language, code, code);
     res.json({ success: true, message: 'Code saved successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save code: ' + error.message });
@@ -510,15 +297,18 @@ app.post('/api/code/save', (req, res) => {
 });
 
 // Get saved code for user and language
-app.get('/api/code/:email/:language', (req, res) => {
+app.get('/api/code/:email/:language', verifyFirebaseToken, async (req, res) => {
   const { email, language } = req.params;
 
+  // Enforce token matches requested email (basic security)
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
+
   try {
-    const stmt = db.prepare('SELECT code FROM user_code WHERE email = ? AND language = ?');
-    const result = stmt.get(email, language);
+    const codeRef = db.collection('users').doc(req.user.uid).collection('user_code').doc(language);
+    const doc = await codeRef.get();
     
-    if (result) {
-      res.json({ code: result.code });
+    if (doc.exists) {
+      res.json({ code: doc.data().code });
     } else {
       res.json({ code: null });
     }
@@ -528,32 +318,33 @@ app.get('/api/code/:email/:language', (req, res) => {
 });
 
 // Get history for a user with optional filtering
-app.get('/api/history/:email', (req, res) => {
+app.get('/api/history/:email', verifyFirebaseToken, async (req, res) => {
   const { email } = req.params;
   const { filename, language, limit = 100 } = req.query;
 
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
+
   try {
-    let query = `
-      SELECT id, email, filename, language, code, input, output, message, status, execution_time_ms, created_at as timestamp
-      FROM code_history 
-      WHERE email = ? 
-    `;
-    const params = [email];
+    // Assuming history is saved under a default project for now
+    let queryRef = db.collection('users').doc(req.user.uid).collection('projects').doc('default').collection('history');
+    
+    if (filename) queryRef = queryRef.where('filename', '==', filename);
+    if (language) queryRef = queryRef.where('language', '==', language);
+    
+    // Firestore ordering
+    queryRef = queryRef.orderBy('createdAt', 'desc').limit(Number(limit) || 100);
 
-    if (filename) {
-      query += ' AND filename = ?';
-      params.push(filename);
-    }
-    if (language) {
-      query += ' AND language = ?';
-      params.push(language);
-    }
+    const snapshot = await queryRef.get();
+    const history = [];
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      history.push({
+        id: doc.id,
+        timestamp: data.createdAt ? data.createdAt.toDate().toISOString() : new Date().toISOString(),
+        ...data
+      });
+    });
 
-    query += ' ORDER BY created_at DESC LIMIT ?';
-    params.push(Number(limit) || 100);
-
-    const stmt = db.prepare(query);
-    const history = stmt.all(...params);
     res.json({ history });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve history: ' + error.message });
@@ -561,7 +352,7 @@ app.get('/api/history/:email', (req, res) => {
 });
 
 // Save code to history (Manual snapshot or Execution record)
-app.post('/api/history/save', (req, res) => {
+app.post('/api/history/save', verifyFirebaseToken, async (req, res) => {
   const { 
     email, 
     filename = 'main.cpp', 
@@ -579,59 +370,75 @@ app.post('/api/history/save', (req, res) => {
   }
 
   try {
-    const stmt = db.prepare(`
-      INSERT INTO code_history (email, filename, language, code, input, output, message, status, execution_time_ms, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    `);
+    const historyRef = db.collection('users').doc(req.user.uid).collection('projects').doc('default').collection('history');
+    const docRef = await historyRef.add({
+      email,
+      filename,
+      language,
+      code,
+      input,
+      output,
+      message,
+      status,
+      executionTimeMs,
+      createdAt: new Date()
+    });
     
-    const result = stmt.run(email, filename, language, code, input, output, message, status, executionTimeMs);
-    res.json({ success: true, message: 'History saved successfully', id: result.lastInsertRowid });
+    res.json({ success: true, message: 'History saved successfully', id: docRef.id });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save history: ' + error.message });
   }
 });
 
 // Delete a history entry
-app.delete('/api/history/:email/:id', (req, res) => {
+app.delete('/api/history/:email/:id', verifyFirebaseToken, async (req, res) => {
   const { email, id } = req.params;
 
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
+
   try {
-    const stmt = db.prepare('DELETE FROM code_history WHERE email = ? AND id = ?');
-    const result = stmt.run(email, id);
+    const docRef = db.collection('users').doc(req.user.uid).collection('projects').doc('default').collection('history').doc(id);
+    await docRef.delete();
     
-    if (result.changes > 0) {
-      res.json({ success: true, message: 'History entry deleted' });
-    } else {
-      res.status(404).json({ error: 'History entry not found' });
-    }
+    res.json({ success: true, message: 'History entry deleted' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete history: ' + error.message });
   }
 });
 
 // Import History endpoints
-app.get('/api/import-history/:email', (req, res) => {
+app.get('/api/import-history/:email', verifyFirebaseToken, async (req, res) => {
   const { email } = req.params;
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
+
   try {
-    const stmt = db.prepare('SELECT * FROM import_history WHERE email = ? ORDER BY created_at DESC LIMIT 50');
-    const history = stmt.all(email);
+    const snapshot = await db.collection('users').doc(req.user.uid).collection('import_history')
+      .orderBy('createdAt', 'desc').limit(50).get();
+    const history = [];
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      history.push({ id: doc.id, ...data, created_at: data.createdAt?.toDate().toISOString() });
+    });
     res.json({ history });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve import history: ' + error.message });
   }
 });
 
-app.post('/api/import-history', (req, res) => {
+app.post('/api/import-history', verifyFirebaseToken, async (req, res) => {
   const { email, filename, importSource = 'Local Upload', status = 'completed', fileSize = 0 } = req.body;
   if (!email || !filename) {
     return res.status(400).json({ error: 'Email and filename are required' });
   }
   try {
-    const stmt = db.prepare(`
-      INSERT INTO import_history (email, filename, import_source, status, file_size, created_at)
-      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    `);
-    stmt.run(email, filename, importSource, status, fileSize);
+    await db.collection('users').doc(req.user.uid).collection('import_history').add({
+      email,
+      filename,
+      importSource,
+      status,
+      fileSize,
+      createdAt: new Date()
+    });
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: 'Failed to log import: ' + error.message });
@@ -667,17 +474,18 @@ function computeLineDiff(text1 = '', text2 = '') {
 }
 
 // Code Comparison & Diff Endpoint
-app.post('/api/code-compare', (req, res) => {
+app.post('/api/code-compare', verifyFirebaseToken, async (req, res) => {
   const { email = 'guest@quantum.ide', filename = 'unknown', v1 = '', v2 = '', v1Label = 'Original Version', v2Label = 'Compared Version' } = req.body;
   
   const result = computeLineDiff(v1, v2);
   const summaryStr = `+${result.summary.added} -${result.summary.removed} =${result.summary.unchanged}`;
 
   try {
-    db.prepare(`
-      INSERT INTO code_comparison_history (email, filename, v1_label, v2_label, diff_summary, created_at)
-      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    `).run(email, filename, v1Label, v2Label, summaryStr);
+    if (req.user) {
+      await db.collection('users').doc(req.user.uid).collection('code_comparison_history').add({
+        email, filename, v1Label, v2Label, diffSummary: summaryStr, createdAt: new Date()
+      });
+    }
   } catch (_) {}
 
   res.json({
@@ -690,11 +498,17 @@ app.post('/api/code-compare', (req, res) => {
   });
 });
 
-app.get('/api/code-compare/history/:email', (req, res) => {
+app.get('/api/code-compare/history/:email', verifyFirebaseToken, async (req, res) => {
   const { email } = req.params;
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
   try {
-    const stmt = db.prepare('SELECT * FROM code_comparison_history WHERE email = ? ORDER BY created_at DESC LIMIT 50');
-    const history = stmt.all(email);
+    const snapshot = await db.collection('users').doc(req.user.uid).collection('code_comparison_history')
+      .orderBy('createdAt', 'desc').limit(50).get();
+    const history = [];
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      history.push({ id: doc.id, ...data, created_at: data.createdAt?.toDate().toISOString() });
+    });
     res.json({ history });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve comparisons: ' + error.message });
@@ -726,8 +540,9 @@ function detectLanguageFromFileName(fileName) {
   return 'cpp';
 }
 
-app.get('/api/project-files/:email', (req, res) => {
+app.get('/api/project-files/:email', verifyFirebaseToken, (req, res) => {
   const { email } = req.params;
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
 
   try {
     const sanitizedEmail = sanitizeFolderName(email);
@@ -739,10 +554,9 @@ app.get('/api/project-files/:email', (req, res) => {
       defaultFiles.forEach(file => {
         fs.writeFileSync(path.join(userWorkspaceDir, file.name), file.content);
         try {
-          db.prepare(`
-            INSERT OR IGNORE INTO project_files (email, filename, language, content, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-          `).run(email, file.name, detectLanguageFromFileName(file.name), file.content);
+          db.collection('users').doc(req.user.uid).collection('project_files').doc(file.name).set({
+            email, filename: file.name, language: detectLanguageFromFileName(file.name), content: file.content, updatedAt: new Date()
+          });
         } catch (_) {}
       });
     }
@@ -781,7 +595,7 @@ app.get('/api/project-files/:email', (req, res) => {
 });
 
 // Save or update one project file for a user (disk + DB + code history snapshot)
-app.post('/api/project-files/save', (req, res) => {
+app.post('/api/project-files/save', verifyFirebaseToken, async (req, res) => {
   const { email, name, content, folder = '' } = req.body;
 
   if (!email || !name || typeof content !== 'string') {
@@ -804,20 +618,16 @@ app.post('/api/project-files/save', (req, res) => {
 
     // Update in database project_files table
     try {
-      db.prepare(`
-        INSERT INTO project_files (email, filename, language, content, folder, updated_at)
-        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(email, filename)
-        DO UPDATE SET content = ?, language = ?, folder = ?, updated_at = CURRENT_TIMESTAMP
-      `).run(email, safeName, lang, content, folder, content, lang, folder);
+      await db.collection('users').doc(req.user.uid).collection('project_files').doc(safeName).set({
+        email, filename: safeName, language: lang, content, folder, updatedAt: new Date()
+      }, { merge: true });
     } catch (_) {}
 
     // Auto-record snapshot in code_history
     try {
-      db.prepare(`
-        INSERT INTO code_history (email, filename, language, code, input, output, message, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `).run(email, safeName, lang, content, '', '', 'Saved Version', 'saved');
+      await db.collection('users').doc(req.user.uid).collection('projects').doc('default').collection('history').add({
+        email, filename: safeName, language: lang, code: content, input: '', output: '', message: 'Saved Version', status: 'saved', createdAt: new Date()
+      });
     } catch (_) {}
 
     res.json({ success: true, message: 'Project file saved successfully' });
@@ -827,7 +637,7 @@ app.post('/api/project-files/save', (req, res) => {
 });
 
 // Rename a project file
-app.post('/api/project-files/rename', (req, res) => {
+app.post('/api/project-files/rename', verifyFirebaseToken, (req, res) => {
   const { email, oldName, newName } = req.body;
 
   if (!email || !oldName || !newName) {
@@ -858,8 +668,9 @@ app.post('/api/project-files/rename', (req, res) => {
 });
 
 // Delete one project file for a user
-app.delete('/api/project-files/:email/:filename', (req, res) => {
+app.delete('/api/project-files/:email/:filename', verifyFirebaseToken, (req, res) => {
   const { email, filename } = req.params;
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
 
   try {
     const sanitizedEmail = sanitizeFolderName(email);
@@ -879,8 +690,9 @@ app.delete('/api/project-files/:email/:filename', (req, res) => {
 });
 
 // Delete all project files for a user (Clear Workspace)
-app.delete('/api/project-files/:email', (req, res) => {
+app.delete('/api/project-files/:email', verifyFirebaseToken, (req, res) => {
   const { email } = req.params;
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
 
   try {
     const sanitizedEmail = sanitizeFolderName(email);
@@ -904,7 +716,7 @@ app.delete('/api/project-files/:email', (req, res) => {
 });
 
 // Open workspace folder in native explorer
-app.post('/api/workspace/open', (req, res) => {
+app.post('/api/workspace/open', verifyFirebaseToken, (req, res) => {
   const { email } = req.body;
   if (!email) {
     return res.status(400).json({ error: 'Email is required' });
@@ -930,8 +742,9 @@ app.post('/api/workspace/open', (req, res) => {
 });
 
 // Get workspace state
-app.get('/api/workspace/state/:email', (req, res) => {
+app.get('/api/workspace/state/:email', verifyFirebaseToken, (req, res) => {
   const { email } = req.params;
+  if (req.user.email !== email) return res.status(403).json({ error: 'Forbidden' });
   try {
     const sanitizedEmail = sanitizeFolderName(email);
     const statePath = path.join(workspaceDir, sanitizedEmail, '.quantum_state.json');
@@ -952,7 +765,7 @@ app.get('/api/workspace/state/:email', (req, res) => {
 });
 
 // Save workspace state
-app.post('/api/workspace/state/save', (req, res) => {
+app.post('/api/workspace/state/save', verifyFirebaseToken, (req, res) => {
   const { email, state } = req.body;
   if (!email || !state) {
     return res.status(400).json({ error: 'Email and state are required' });
@@ -972,7 +785,7 @@ app.post('/api/workspace/state/save', (req, res) => {
 });
 
 // Compile and execute code
-app.post('/api/compile', async (req, res) => {
+app.post('/api/compile', verifyFirebaseToken, async (req, res) => {
   const { code, language, input, email, filename } = req.body;
 
   if (!code || !language) {
@@ -992,15 +805,40 @@ app.post('/api/compile', async (req, res) => {
       fs.writeFileSync(workspaceFilePath, code);
     }
 
+    // Automatically record persistent execution snapshot in code_history
+    const recordHistory = async (finalSuccess, finalOutput, finalError, finalDuration) => {
+      if (email && req.user) {
+        try {
+          await db.collection('users').doc(req.user.uid).collection('projects').doc('default').collection('history').add({
+            email,
+            filename: filename || 'active_code',
+            language: language.toLowerCase(),
+            code,
+            input: input || '',
+            output: finalSuccess ? (finalOutput || '') : (finalError || ''),
+            message: finalSuccess ? 'Execution Completed' : 'Execution Failed',
+            status: finalSuccess ? 'success' : 'error',
+            executionTimeMs: finalDuration,
+            createdAt: new Date()
+          });
+        } catch (histErr) {
+          console.error('History save error:', histErr);
+        }
+      }
+    };
+
     // Query cache to minimize latency
     const cacheKey = shortHash(`${language.toLowerCase()}:${code}:${input || ''}`);
     try {
-      const cached = db.prepare('SELECT * FROM run_cache WHERE key = ?').get(cacheKey);
-      if (cached) {
+      const cachedRef = db.collection('run_cache').doc(cacheKey);
+      const cached = await cachedRef.get();
+      if (cached.exists) {
+        const data = cached.data();
+        await recordHistory(data.success, data.output, data.error, 0); // 0ms for cache hit
         return res.json({
-          success: !!cached.success,
-          output: cached.output,
-          error: cached.error || undefined,
+          success: !!data.success,
+          output: data.output,
+          error: data.error || undefined,
           cached: true
         });
       }
@@ -1035,33 +873,17 @@ app.post('/api/compile', async (req, res) => {
 
     // Save outputs to run_cache
     try {
-      db.prepare('INSERT OR REPLACE INTO run_cache (key, success, output, error) VALUES (?, ?, ?, ?)')
-        .run(cacheKey, result.success ? 1 : 0, result.output || '', result.error || null);
+      await db.collection('run_cache').doc(cacheKey).set({
+        success: result.success ? true : false,
+        output: result.output || '',
+        error: result.error || null,
+        createdAt: new Date()
+      });
     } catch (cacheErr) {
       console.error('Cache save error:', cacheErr);
     }
 
-    // Automatically record persistent execution snapshot in code_history
-    if (email) {
-      try {
-        db.prepare(`
-          INSERT INTO code_history (email, filename, language, code, input, output, message, status, execution_time_ms, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        `).run(
-          email,
-          filename || 'active_code',
-          langLower,
-          code,
-          input || '',
-          result.success ? (result.output || '') : (result.error || ''),
-          result.success ? 'Execution Completed' : 'Execution Failed',
-          result.success ? 'success' : 'error',
-          durationMs
-        );
-      } catch (histErr) {
-        console.error('History save error:', histErr);
-      }
-    }
+    await recordHistory(result.success, result.output, result.error, durationMs);
 
     res.json(result);
   } catch (error) {

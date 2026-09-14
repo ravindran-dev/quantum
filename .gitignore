@@ -35,6 +35,8 @@ backend/quantum_compiler_db.json
 .env
 .env.local
 .env.*.local
+backend/serviceAccountKey.json
+frontend/src/firebase.js
 
 # IDE & Editor Configs
 .vscode/

@@ -43,14 +43,39 @@ const History = ({ userEmail, onClose, onLoadCode }) => {
     onClose();
   };
 
-  const formatDate = (timestamp) => {
+  const formatRelativeTime = (timestamp) => {
     const date = new Date(timestamp);
-    return date.toLocaleString('en-US', {
-      month: 'short',
+    const now = new Date();
+    const diffMs = now - date;
+    const diffMins = Math.floor(diffMs / 60000);
+
+    if (diffMins < 1) return 'Just now';
+    if (diffMins < 60) return `${diffMins} ${diffMins === 1 ? 'minute' : 'minutes'} ago`;
+
+    const isToday = now.toDateString() === date.toDateString();
+    
+    const yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const isYesterday = yesterday.toDateString() === date.toDateString();
+    
+    const timeString = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+
+    if (isToday) return `Today, ${timeString}`;
+    if (isYesterday) return `Yesterday, ${timeString}`;
+
+    const dateString = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return `${dateString}, ${timeString}`;
+  };
+
+  const getFullTimestamp = (timestamp) => {
+    return new Date(timestamp).toLocaleString('en-US', {
+      month: 'long',
       day: 'numeric',
       year: 'numeric',
       hour: '2-digit',
-      minute: '2-digit'
+      minute: '2-digit',
+      second: '2-digit',
+      timeZoneName: 'short'
     });
   };
 
@@ -108,7 +133,9 @@ const History = ({ userEmail, onClose, onLoadCode }) => {
                       >
                         {item.language.toUpperCase()}
                       </span>
-                      <span className="history-date">{formatDate(item.timestamp)}</span>
+                      <span className="history-date" title={getFullTimestamp(item.timestamp)}>
+                        {formatRelativeTime(item.timestamp)}
+                      </span>
                     </div>
                     <div className="history-item-actions">
                       <button 

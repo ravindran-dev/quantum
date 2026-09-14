@@ -121,6 +121,10 @@
   color: var(--text-primary);
 }
 
+.topbar-icon-btn:active {
+  transform: scale(0.95);
+}
+
 /* Language selector dropdown */
 .lang-select-wrapper {
   position: relative;
@@ -417,6 +421,10 @@
   color: var(--text-primary);
 }
 
+.file-menu-btn:active {
+  transform: scale(0.95);
+}
+
 .file-context-menu {
   position: absolute;
   right: 0;
@@ -430,6 +438,7 @@
   flex-direction: column;
   min-width: 90px;
   padding: 4px;
+  animation: popupIn 0.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .file-context-menu button {
@@ -578,21 +587,34 @@
 
 .tab-close-btn {
   background: none;
-  border: none;
+  border: 1px solid transparent;
   color: var(--text-dim);
   font-size: 11px;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 2px;
-  padding: 2px;
-  margin-left: 2px;
+  border-radius: 50%;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-left: 4px;
+  transition: all 0.15s ease;
 }
 
 .tab-close-btn:hover {
   color: var(--text-primary);
-  background: #f1f5f9;
+  background: rgba(0, 0, 0, 0.05);
+  border-color: rgba(0, 0, 0, 0.1);
+}
+
+[data-theme="dark"] .tab-close-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.tab-close-btn:active {
+  transform: scale(0.9);
 }
 
 .editor-new-tab-btn {
@@ -944,6 +966,12 @@
   width: 420px;
   max-width: 90vw;
   padding: 20px;
+  animation: popupIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes popupIn {
+  from { opacity: 0; transform: translateY(-8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .modal-header {
@@ -961,11 +989,32 @@
 
 .modal-close {
   background: none;
-  border: none;
+  border: 1px solid transparent;
   color: var(--text-muted);
   cursor: pointer;
   font-size: 14px;
-  padding: 4px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s ease;
+}
+
+.modal-close:hover {
+  color: var(--text-primary);
+  background: rgba(0, 0, 0, 0.05);
+  border-color: rgba(0, 0, 0, 0.1);
+}
+
+[data-theme="dark"] .modal-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.modal-close:active {
+  transform: scale(0.9);
 }
 
 .modal-body {
@@ -3035,4 +3084,15 @@
 }
 
 
+
+
+/* Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 

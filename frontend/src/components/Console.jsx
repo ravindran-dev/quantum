@@ -1,4 +1,5 @@
-import React, { useMemo } from 'react';
+import React, { useState } from 'react';
+import Editor from '@monaco-editor/react';
 
 export default function Console({ 
   activeTab, 
@@ -16,18 +17,14 @@ export default function Console({
   consoleSize,
   setConsoleSize
 }) {
-  // Compute line numbers for input
-  const inputLineCount = useMemo(() => {
-    if (!input) return 1;
-    return Math.max(1, input.split('\n').length);
-  }, [input]);
+  const [copiedStates, setCopiedStates] = useState({ input: false, output: false, errors: false });
 
-  // Compute line numbers for output / error
-  const displayedRightContent = activeTab === 'errors' ? error : (output || 'Ready for execution.');
-  const outputLineCount = useMemo(() => {
-    if (!displayedRightContent) return 1;
-    return Math.max(1, displayedRightContent.split('\n').length);
-  }, [displayedRightContent]);
+  const handleCopy = (text, type) => {
+    if (text === undefined || text === null) return;
+    navigator.clipboard.writeText(text.toString()).catch(() => {});
+    setCopiedStates(prev => ({ ...prev, [type]: true }));
+    setTimeout(() => setCopiedStates(prev => ({ ...prev, [type]: false })), 2000);
+  };
 
   const toggleConsoleExpand = () => {
     if (consoleSize === 'collapsed') {
@@ -37,6 +34,26 @@ export default function Console({
     } else {
       setConsoleSize('normal');
     }
+  };
+
+  const commonEditorOptions = {
+    fontFamily: "'JetBrains Mono', 'Consolas', monospace",
+    fontSize: 13,
+    lineHeight: 20,
+    scrollBeyondLastLine: false,
+    minimap: { enabled: false },
+    lineNumbers: 'on',
+    lineNumbersMinChars: 3,
+    glyphMargin: false,
+    folding: false,
+    renderLineHighlight: 'none',
+    scrollbar: {
+      verticalScrollbarSize: 8,
+      horizontalScrollbarSize: 8,
+    },
+    padding: { top: 10 },
+    wordWrap: 'on',
+    contextmenu: false,
   };
 
   return (
@@ -125,32 +142,38 @@ export default function Console({
           <div className="console-pane-column">
             <div className="console-pane-title-row">
               <span className="console-pane-title">STDIN (Input)</span>
-              {input && (
-                <button className="console-text-action-btn" onClick={clearInput} title="Clear stdin">
-                  Clear
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button 
+                  className="console-text-action-btn copy-btn" 
+                  onClick={() => handleCopy(input, 'input')} 
+                  title="Copy input"
+                >
+                  {copiedStates.input ? (
+                    <span className="copied-text" style={{display: 'flex', alignItems: 'center', gap: '4px'}}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12"/></svg> Copied</span>
+                  ) : (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  )}
                 </button>
-              )}
+                {input && (
+                  <button className="console-text-action-btn" onClick={clearInput} title="Clear stdin">
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="console-box-container">
-              {/* Gutter with line numbers */}
-              <div className="console-gutter">
-                {Array.from({ length: inputLineCount }, (_, i) => (
-                  <div key={i} className="gutter-line">{i + 1}</div>
-                ))}
-              </div>
-              
-              {/* Input Textarea */}
-              <textarea 
-                className="console-textarea"
-                placeholder="Enter input here (optional)..."
+              <Editor
+                height="100%"
+                language="plaintext"
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
-                spellCheck="false"
+                onChange={(val) => setInput(val || '')}
+                theme="quantum-light"
+                options={{
+                  ...commonEditorOptions,
+                  readOnly: false,
+                }}
               />
-
-              {/* Resize grip decorative lines */}
-              <div className="textarea-resize-grip" />
             </div>
           </div>
 
@@ -166,6 +189,17 @@ export default function Console({
                     {executionStats}
                   </span>
                 )}
+                <button 
+                  className="console-text-action-btn copy-btn" 
+                  onClick={() => handleCopy(activeTab === 'errors' ? error : output, activeTab === 'errors' ? 'errors' : 'output')} 
+                  title={activeTab === 'errors' ? "Copy errors" : "Copy output"}
+                >
+                  {(activeTab === 'errors' ? copiedStates.errors : copiedStates.output) ? (
+                    <span className="copied-text" style={{display: 'flex', alignItems: 'center', gap: '4px'}}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12"/></svg> Copied</span>
+                  ) : (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  )}
+                </button>
                 {activeTab === 'errors' && error && (
                   <button className="console-text-action-btn" onClick={clearErrors} title="Clear errors">
                     Clear
@@ -180,34 +214,23 @@ export default function Console({
             </div>
 
             <div className={`console-box-container ${activeTab === 'errors' && error ? 'error-mode' : ''}`}>
-              {/* Gutter with line numbers */}
-              <div className="console-gutter">
-                {Array.from({ length: outputLineCount }, (_, i) => (
-                  <div key={i} className="gutter-line">{i + 1}</div>
-                ))}
-              </div>
-
-              {/* Output Display */}
-              <div className="console-output-content">
-                {isRunning ? (
+              {isRunning ? (
+                <div className="console-output-content" style={{padding: '10px 14px'}}>
                   <span className="output-status-running">Running program...</span>
-                ) : activeTab === 'errors' ? (
-                  error ? (
-                    <div className="error-container">
-                      <div className="error-badge-header">
-                        {error.includes('Compilation Error') ? 'COMPILATION ERROR' : 'RUNTIME ERROR'}
-                      </div>
-                      <pre className="output-error-text">{error}</pre>
-                    </div>
-                  ) : (
-                    <span className="output-placeholder-text">No errors encountered.</span>
-                  )
-                ) : output ? (
-                  <pre className="output-success-text">{output}</pre>
-                ) : (
-                  <span className="output-placeholder-text">Ready for execution.</span>
-                )}
-              </div>
+                </div>
+              ) : (
+                <Editor
+                  height="100%"
+                  language="plaintext"
+                  value={activeTab === 'errors' ? (error || 'No errors encountered.') : (output || 'Ready for execution.')}
+                  theme="quantum-light"
+                  options={{
+                    ...commonEditorOptions,
+                    readOnly: true,
+                    domReadOnly: true,
+                  }}
+                />
+              )}
             </div>
           </div>
         </div>

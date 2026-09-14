@@ -445,9 +445,9 @@ export function HistoryCenterModal({
   };
 
   // Restore snapshot to editor
-  const handleRestore = (code, filename) => {
-    onRestoreCode(code, filename);
-    showToast(`Restored ${filename || 'file'} to workspace editor`);
+  const handleRestore = (code, input, filename) => {
+    onRestoreCode(code, input, filename);
+    showToast(`Restored ${filename || 'file'} to workspace editor. Please save to confirm.`);
     onClose();
   };
 
@@ -538,7 +538,7 @@ export function HistoryCenterModal({
                           <button className="btn-sm btn-primary" onClick={() => handleCompare(item)}>
                             Compare Diff
                           </button>
-                          <button className="btn-sm btn-success" onClick={() => handleRestore(item.code, item.filename)}>
+                          <button className="btn-sm btn-success" onClick={() => handleRestore(item.code, item.input, item.filename)}>
                             Restore
                           </button>
                           <button className="btn-sm btn-danger" onClick={(e) => handleDeleteSnapshot(item.id, e)}>
@@ -576,7 +576,7 @@ export function HistoryCenterModal({
                       {selectedSnapshotForDiff && (
                         <button 
                           className="run-btn" 
-                          onClick={() => handleRestore(selectedSnapshotForDiff.code, selectedSnapshotForDiff.filename)}
+                          onClick={() => handleRestore(selectedSnapshotForDiff.code, selectedSnapshotForDiff.input, selectedSnapshotForDiff.filename)}
                         >
                           Restore This Version
                         </button>

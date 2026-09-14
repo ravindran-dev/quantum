@@ -25,6 +25,22 @@ import './App.css';
 const BACKEND_URL = 'http://localhost:5000';
 const DEFAULT_EMAIL = 'developer@quantum.ide';
 
+import { auth } from './firebase';
+import { onAuthStateChanged } from 'firebase/auth';
+
+// Automatically attach Firebase ID Token to all axios requests
+axios.interceptors.request.use(async (config) => {
+  if (auth.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      config.headers.Authorization = `Bearer ${token}`;
+    } catch (e) {
+      console.warn("Failed to attach Firebase token", e);
+    }
+  }
+  return config;
+});
+
 const defaultCode = {
   cpp: `#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    cout << "Hello, Quantum C++!" << endl;\n    return 0;\n}`,
   python: `print("Hello, Quantum Python!")`,
@@ -93,6 +109,16 @@ function App() {
   const codeRef = useRef(defaultCode.cpp);
   const editorRef = useRef(null);
   const isDirtyRef = useRef(false);
+  const [isCopiedCode, setIsCopiedCode] = useState(false);
+
+  const handleCopyCode = () => {
+    const text = codeRef.current;
+    if (text) {
+      navigator.clipboard.writeText(text).catch(() => {});
+      setIsCopiedCode(true);
+      setTimeout(() => setIsCopiedCode(false), 2000);
+    }
+  };
 
   // Status Info
   const [cursorPos, setCursorPos] = useState({ line: 7, col: 1 });
@@ -135,6 +161,7 @@ function App() {
   const [showDebugModal, setShowDebugModal] = useState(false);
   const [isDebugLoading, setIsDebugLoading] = useState(false);
   const [diagnosticResult, setDiagnosticResult] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
 
   // Toast Helper
   const showToast = useCallback((msg) => {
@@ -148,6 +175,23 @@ function App() {
     localStorage.setItem('quantum_theme', theme);
   }, [theme]);
 
+  // Sync user profile with Firebase Auth
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      if (firebaseUser) {
+        // Sync user state with firebase user
+        setUser(prev => ({
+          ...prev,
+          uid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name: firebaseUser.displayName || prev.name || 'Developer'
+        }));
+      }
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
   // Sync user profile to localStorage
   useEffect(() => {
     localStorage.setItem('quantum_user', JSON.stringify(user));
@@ -160,6 +204,8 @@ function App() {
 
   // Load project files from Backend on mount & handle ?share=ID URL query
   useEffect(() => {
+    if (!authReady) return;
+
     const initWorkspace = async () => {
       // 1. Check for shared project in URL query
       const urlParams = new URLSearchParams(window.location.search);
@@ -203,7 +249,7 @@ function App() {
     };
 
     initWorkspace();
-  }, [user.email, showToast]);
+  }, [user.email, showToast, authReady]);
 
   // Monaco editor configuration & mount
   const handleEditorDidMount = (editor, monaco) => {
@@ -622,7 +668,7 @@ function App() {
   };
 
   // Robust restore code version from History Center or Auth Portal
-  const handleRestoreFromHistory = useCallback(async (restoredCode, restoredFilename) => {
+  const handleRestoreFromHistory = useCallback(async (restoredCode, restoredInput, restoredFilename) => {
     if (!restoredCode) return;
     const targetName = restoredFilename || activeFileName || 'main.cpp';
     const lang = detectLanguage(targetName);
@@ -642,36 +688,23 @@ function App() {
     setActiveFileName(targetName);
     setLanguage(lang);
 
-    // 3. Update editor ref & code buffer
+    // 3. Update editor ref, code buffer & input
     codeRef.current = restoredCode;
-    isDirtyRef.current = false;
-    setIsSaved(true);
+    if (restoredInput !== undefined && restoredInput !== null) {
+      setInput(restoredInput);
+    }
+    
+    // Mark as unsaved so user can explicitly save it
+    isDirtyRef.current = true;
+    setIsSaved(false);
 
     if (editorRef.current) {
       editorRef.current.setValue(restoredCode);
     }
 
-    // 4. Save restored version to physical workspace & SQLite DB
-    try {
-      await axios.post(`${BACKEND_URL}/api/project-files/save`, {
-        email: user.email,
-        name: targetName,
-        content: restoredCode
-      });
-      await axios.post(`${BACKEND_URL}/api/history/save`, {
-        email: user.email,
-        filename: targetName,
-        language: lang,
-        code: restoredCode,
-        message: 'Restored Version from History',
-        status: 'restored'
-      });
-    } catch (e) {
-      console.warn('Backend restore save notice:', e);
-    }
-
-    showToast(`Restored ${targetName} to editor buffer`);
-  }, [activeFileName, user.email, showToast]);
+    // Note: Do not save to DB automatically. Let the user explicitly save the restored version.
+    showToast(`Restored ${targetName} to editor. Please save to confirm.`);
+  }, [activeFileName, showToast]);
 
   // Global Keyboard Shortcuts
   useEffect(() => {
@@ -842,6 +875,23 @@ function App() {
 
               {/* Right: Editor Status & Actions */}
               <div className="editor-meta-group">
+                {/* Copy Code Button */}
+                <button 
+                  className="editor-fullscreen-btn" 
+                  onClick={handleCopyCode}
+                  title="Copy code"
+                  style={{ display: 'flex', alignItems: 'center', gap: '4px' }}
+                >
+                  {isCopiedCode ? (
+                    <span style={{ fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px', color: 'var(--accent-blue)' }}>
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12"/></svg>
+                      Copied
+                    </span>
+                  ) : (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  )}
+                </button>
+
                 {/* Saved / Unsaved Status Indicator */}
                 <div 
                   className="editor-saved-indicator clickable" 
