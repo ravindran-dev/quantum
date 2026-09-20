@@ -1,4 +1,4 @@
-# Deployment Guide for Quantum Compiler
+# QuantumIDE — Cloud Deployment Guide
 
 ## Architecture Overview
 
@@ -46,14 +46,11 @@ Due to the nature of this application (executing arbitrary code with system comp
    ```
 
 2. **Update backend URL in frontend**:
-   Edit `frontend/src/App.js` and change:
-   ```javascript
-   const BACKEND_URL = 'https://your-app.railway.app'; // Replace with your Railway URL
-   ```
+   Set `VITE_BACKEND_URL` as a Vercel environment variable, or edit `frontend/src/utils/apiConfig.js` to return your Railway URL as the fallback.
 
 3. **Deploy to Vercel**:
    ```bash
-   cd /home/ravi/quantum
+   # From the project root
    vercel
    ```
 
@@ -123,7 +120,7 @@ railway up
 - `NODE_ENV`: production
 
 ### Frontend (Vercel)
-- `REACT_APP_BACKEND_URL`: Your backend URL
+- `VITE_BACKEND_URL`: Your backend URL (read by `frontend/src/utils/apiConfig.js`)
 
 ## Important Notes
 
@@ -143,15 +140,15 @@ railway init
 railway up
 railway domain
 
-# Note the URL, then update frontend/src/App.js
-# Frontend on Vercel
+# Note the URL, set VITE_BACKEND_URL in Vercel dashboard
+# Then deploy the frontend:
 cd ..
 vercel --prod
 ```
 
 ### Using Vercel (Frontend only)
 ```bash
-cd /home/ravi/quantum
+# From the project root
 vercel --prod
 ```
 
