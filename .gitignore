@@ -1,14 +1,30 @@
+# ==============================
+# QuantumIDE .gitignore
+# ==============================
+
 # Dependencies
 node_modules/
 frontend/node_modules/
 backend/node_modules/
 
-# Build outputs
+# Build Outputs
 frontend/build/
 frontend/dist/
 dist/
+dist-electron/
+build/
+out/
 
-# Compiler Cache & Temporary Execution Files (GCC, Java, Python, Node.js)
+# Electron Packaging
+bin/
+*.blockmap
+latest.yml
+
+# Vite Cache
+frontend/.vite-cache/
+.vite/
+
+# Compiler Cache & Temporary Execution Files
 backend/cache/
 backend/temp/
 *.gch
@@ -19,6 +35,8 @@ backend/temp/
 *.obj
 *.pdb
 *.ilk
+*.pyc
+__pycache__/
 
 # User Workspaces & Local Execution State
 backend/workspace/
@@ -35,6 +53,9 @@ backend/quantum_compiler_db.json
 .env
 .env.local
 .env.*.local
+.env.production
+.env.development
+backend/.env
 backend/serviceAccountKey.json
 frontend/src/firebase.js
 
@@ -45,11 +66,16 @@ frontend/src/firebase.js
 *.swo
 *.sublime-project
 *.sublime-workspace
+.project
+.classpath
+.settings/
 
 # Operating System Files
 .DS_Store
 Thumbs.db
 ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
 
 # Logs
 *.log
@@ -58,4 +84,21 @@ yarn-debug.log*
 yarn-error.log*
 backend.log
 frontend.log
-.vercel
+
+# Coverage & Testing
+coverage/
+.nyc_output/
+
+# Temporary Files
+tmp/
+temp/
+*.tmp
+*.bak
+
+# Vercel / Railway (obsolete)
+.vercel/
+
+# Misc
+.cache/
+*.tgz
+*.tar.gz
