@@ -1,6 +1,7 @@
 import React, { useRef, useEffect } from 'react';
 import { ProfileDropdown } from './Modals';
 import LanguageDropdown from './LanguageDropdown';
+import MenuBar from './MenuBar';
 
 export default function TopBar({ 
   language, 
@@ -11,9 +12,11 @@ export default function TopBar({
   onToggleSidebar,
   onOpenSettings,
   onOpenDebug,
+  aiStatus = 'idle',
+  isAiLoading = false,
+  syncStatus = 'SYNCED',
   onOpenHistory,
   onOpenAuthPortal,
-  onShare,
   currentTheme,
   onToggleTheme,
   user,
@@ -25,7 +28,18 @@ export default function TopBar({
   onSignOut,
   onSignIn,
   showProfileMenu,
-  setShowProfileMenu
+  setShowProfileMenu,
+  // MenuBar actions
+  onNewFile,
+  onOpenFile,
+  onSaveFile,
+  onCloseCurrentTab,
+  onToggleConsole,
+  onToggleFocusMode,
+  onToggleFullscreen,
+  onUndo,
+  onRedo,
+  onSelectAll
 }) {
   const profileRef = useRef(null);
 
@@ -62,8 +76,39 @@ export default function TopBar({
           <span className="logo-quantum">Quantum</span><span className="logo-ide">IDE</span>
         </div>
 
-        <div className="topbar-subtitle">
-          Code · Compile · Create
+        {/* Integrated VS Code-style File/Edit/View/Run/Help Navigation Menus */}
+        <MenuBar 
+          onNewFile={onNewFile}
+          onOpenFile={onOpenFile}
+          onSaveFile={onSaveFile}
+          onCloseCurrentTab={onCloseCurrentTab}
+          onToggleSidebar={onToggleSidebar}
+          onToggleConsole={onToggleConsole}
+          onToggleAiPanel={onOpenDebug}
+          onToggleFocusMode={onToggleFocusMode}
+          onToggleFullscreen={onToggleFullscreen}
+          onRunCode={handleRun}
+          onDebugCode={onOpenDebug}
+          onOpenShortcuts={onOpenShortcuts}
+          onOpenAbout={onOpenAbout}
+          onOpenSettings={onOpenSettings}
+          onUndo={onUndo}
+          onRedo={onRedo}
+          onSelectAll={onSelectAll}
+        />
+
+        {/* Connection & Cloud Sync Status Badge */}
+        <div className={`sync-status-badge status-${(syncStatus || 'synced').toLowerCase()}`} title={`Sync Status: ${syncStatus}`}>
+          {syncStatus === 'SYNCING' ? (
+            <span className="sync-spin">↻</span>
+          ) : syncStatus === 'CONFLICT' ? (
+            <span>⚠</span>
+          ) : syncStatus === 'OFFLINE' ? (
+            <span className="sync-dot offline-dot" />
+          ) : (
+            <span className="sync-dot" />
+          )}
+          <span>{syncStatus === 'SYNCING' ? 'Syncing...' : syncStatus === 'CONFLICT' ? 'Conflict' : syncStatus === 'OFFLINE' ? 'Offline' : 'Cloud Synced'}</span>
         </div>
       </div>
 
@@ -92,39 +137,31 @@ export default function TopBar({
 
         {/* Debug Diagnostics Button */}
         <button 
-          className="topbar-outline-btn debug-btn" 
+          className={`topbar-outline-btn debug-btn ${isAiLoading ? 'loading' : ''} ${aiStatus === 'success' ? 'success' : ''}`} 
           onClick={onOpenDebug}
-          disabled={isRunning || !activeFileName}
-          title="Run Compiler Diagnostics & Static Analysis"
+          disabled={isRunning || isAiLoading || !activeFileName}
+          title="Run Quantum AI Diagnostics & Static Analysis"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <rect width="8" height="14" x="8" y="6" rx="4"/>
-            <path d="m19 7-3 2"/>
-            <path d="m5 7 3 2"/>
-            <path d="m19 19-3-2"/>
-            <path d="m5 19 3-2"/>
-            <path d="M20 13h-4"/>
-            <path d="M4 13h4"/>
-            <path d="m10 4 1 2"/>
-            <path d="m14 4-1 2"/>
-          </svg>
-          <span>Debug</span>
-        </button>
-
-        {/* Share Button */}
-        <button 
-          className="topbar-outline-btn share-btn" 
-          onClick={onShare}
-          title="Generate Shareable Project Link"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="18" cy="5" r="3"/>
-            <circle cx="6" cy="12" r="3"/>
-            <circle cx="18" cy="19" r="3"/>
-            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
-            <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
-          </svg>
-          <span>Share</span>
+          {isAiLoading ? (
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="spinning-icon">
+              <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
+            </svg>
+          ) : (
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect width="8" height="14" x="8" y="6" rx="4"/>
+              <path d="m19 7-3 2"/>
+              <path d="m5 7 3 2"/>
+              <path d="m19 19-3-2"/>
+              <path d="m5 19 3-2"/>
+              <path d="M20 13h-4"/>
+              <path d="M4 13h4"/>
+              <path d="m10 4 1 2"/>
+              <path d="m14 4-1 2"/>
+            </svg>
+          )}
+          <span>
+            {isAiLoading ? 'Analyzing...' : (aiStatus === 'success' ? 'Analysis Ready' : (aiStatus === 'error' ? 'AI Unavailable' : 'Debug'))}
+          </span>
         </button>
 
         {/* Code History & Comparison Center Quick Button */}
@@ -173,11 +210,18 @@ export default function TopBar({
           <div 
             className="user-avatar" 
             onClick={() => setShowProfileMenu(!showProfileMenu)}
-            title="User Profile & Account Settings"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setShowProfileMenu(!showProfileMenu);
+              }
+            }}
+            title={`Profile: ${user?.name || 'Developer'} (${user?.email || 'guest'})`}
             role="button"
+            aria-label="User profile menu"
             tabIndex={0}
           >
-            {user.name ? user.name.charAt(0).toUpperCase() : 'D'}
+            {user?.name ? user.name.charAt(0).toUpperCase() : user?.email ? user.email.charAt(0).toUpperCase() : 'G'}
           </div>
 
           {showProfileMenu && (

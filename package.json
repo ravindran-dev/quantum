@@ -1,20 +1,98 @@
 {
   "name": "quantum-compiler",
   "version": "2.1.0",
-  "description": "Professional web-based code compiler for C++, Python, and Java",
+  "description": "QuantumIDE - Windows Native C++, Python, Java & JavaScript IDE",
+  "main": "electron/main.js",
   "scripts": {
+    "start": "node quantum-launch.js",
+    "dev": "node quantum-launch.js",
+    "dev:desktop": "node quantum-launch.js --desktop",
+    "backend": "cd backend && npm start",
+    "frontend": "cd frontend && npm start",
     "install-all": "cd backend && npm install && cd ../frontend && npm install",
-    "start": "cd backend && node server.js",
-    "build": "npm --prefix frontend run build",
-    "vercel-build": "cd frontend && npm install && npm run build"
+    "build": "npm run build:frontend",
+    "build:frontend": "npm --prefix frontend run build",
+    "package:win": "npm run build:frontend && electron-builder --win dir",
+    "update:installed": "powershell -ExecutionPolicy Bypass -File ./scripts/update-installed.ps1",
+    "dist:win": "npm run build:frontend && electron-builder --win nsis portable",
+    "dist:nsis": "npm run build:frontend && electron-builder --win nsis",
+    "dist:portable": "npm run build:frontend && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "com.quantumide.app",
+    "productName": "QuantumIDE",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "electron/**/*",
+      "frontend/dist/**/*",
+      "assets/**/*",
+      "!**/node_modules/*/{CHANGELOG.md,README.md,README,test,tests,example,examples}",
+      "!**/*.{o,obj,exe,class,pyc}"
+    ],
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend",
+        "filter": [
+          "**/*",
+          "!node_modules/**/*",
+          "!temp/**/*",
+          "!cache/**/*",
+          "!workspace/**/*",
+          "!*.log",
+          "!test*.js"
+        ]
+      },
+      {
+        "from": "backend/node_modules",
+        "to": "backend/node_modules"
+      },
+      {
+        "from": "bin",
+        "to": "bin"
+      },
+      {
+        "from": "assets",
+        "to": "assets"
+      }
+    ],
+    "win": {
+      "target": [
+        "dir",
+        "nsis",
+        "portable"
+      ],
+      "icon": "assets/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "QuantumIDE",
+      "uninstallDisplayName": "QuantumIDE",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "QuantumIDE-Portable.exe"
+    }
   },
   "keywords": [
     "compiler",
     "code-editor",
     "monaco-editor",
     "react",
-    "nodejs"
+    "nodejs",
+    "electron",
+    "windows-ide"
   ],
-  "author": "Quantum Team",
-  "license": "MIT"
+  "author": "ravindran-dev",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^44.4.3",
+    "electron-builder": "^26.7.1"
+  }
 }

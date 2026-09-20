@@ -18,3 +18,13 @@ body {
 code, pre, textarea {
   font-family: 'JetBrains Mono', 'Consolas', monospace;
 }
+
+/* Ensure all buttons have pointer cursor and smooth transition */
+button {
+  cursor: pointer;
+  transition: all 0.2s ease-in-out;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}

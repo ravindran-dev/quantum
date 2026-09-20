@@ -1,7 +1,7 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 
 export default function Sidebar({
-  files,
+  files = [],
   activeFileName,
   openFile,
   onOpenNewFileModal,
@@ -14,7 +14,10 @@ export default function Sidebar({
   refreshFiles,
   folders = [],
   toggleFolder,
-  recentFiles = []
+  recentFiles = [],
+  isLoading = false,
+  workspaceError = null,
+  onRetry
 }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeMenuFile, setActiveMenuFile] = useState(null);
@@ -24,9 +27,15 @@ export default function Sidebar({
     f.name.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
+  useEffect(() => {
+    const handleGlobalClick = () => setActiveMenuFile(null);
+    window.addEventListener('click', handleGlobalClick);
+    return () => window.removeEventListener('click', handleGlobalClick);
+  }, []);
+
   const handleMenuClick = (e, fileName) => {
     e.stopPropagation();
-    setActiveMenuFile(activeMenuFile === fileName ? null : fileName);
+    setActiveMenuFile(prev => prev === fileName ? null : fileName);
   };
 
   const handleUploadClick = () => {
@@ -69,6 +78,7 @@ export default function Sidebar({
     <aside className="sidebar-card">
       {/* Hidden Native File Input */}
       <input 
+        id="sidebar-file-upload-input"
         type="file" 
         ref={fileInputRef} 
         onChange={onFileInputChange} 
@@ -78,7 +88,10 @@ export default function Sidebar({
 
       {/* Sidebar Header */}
       <div className="sidebar-header">
-        <span className="sidebar-title">Files</span>
+        <div className="sidebar-title-group">
+          <span className="sidebar-title">Files</span>
+          {files.length > 0 && <span className="sidebar-count">({files.length})</span>}
+        </div>
         <div className="sidebar-actions">
           {/* Add File Button */}
           <button 
@@ -99,7 +112,7 @@ export default function Sidebar({
           <button 
             className="sidebar-icon-btn" 
             onClick={handleUploadClick} 
-            title="Upload File from Disk"
+            title="Upload File from Computer"
             aria-label="Upload File"
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -127,7 +140,7 @@ export default function Sidebar({
           <button 
             className="sidebar-icon-btn" 
             onClick={refreshFiles} 
-            title="Refresh File Explorer"
+            title="Sync Workspace with Cloud"
             aria-label="Refresh Files"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -166,7 +179,7 @@ export default function Sidebar({
         </div>
       </div>
 
-      {/* Folders List (if any) */}
+      {/* Folders Section */}
       {folders.length > 0 && (
         <div className="folder-tree-section">
           {folders.map(folder => (
@@ -185,11 +198,41 @@ export default function Sidebar({
         </div>
       )}
 
-      {/* Files Tree List */}
+      {/* Files Tree List / Loading / Error / Empty States */}
       <div className="file-tree-container">
-        {filteredFiles.length === 0 ? (
+        {isLoading ? (
+          <div className="sidebar-loading-state">
+            <div className="sidebar-spinner" />
+            <span>Loading workspace...</span>
+          </div>
+        ) : workspaceError ? (
+          <div className="sidebar-error-state">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ef4444" strokeWidth="2">
+              <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+            </svg>
+            <p>Workspace unavailable</p>
+            {onRetry && (
+              <button className="sidebar-retry-btn" onClick={onRetry}>
+                Retry
+              </button>
+            )}
+          </div>
+        ) : filteredFiles.length === 0 ? (
           <div className="file-list-empty">
-            {searchQuery ? 'No files match your search' : 'No files in workspace'}
+            {searchQuery ? (
+              <span>No files match your search</span>
+            ) : (
+              <div className="empty-workspace-sidebar">
+                <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" opacity="0.4">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
+                <p>Empty workspace</p>
+                <div className="empty-sidebar-btns">
+                  <button onClick={onOpenNewFileModal} className="btn-empty-create">+ New File</button>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           filteredFiles.map(file => {
@@ -199,6 +242,10 @@ export default function Sidebar({
                 key={file.name} 
                 className={`file-row ${isActive ? 'active' : ''}`}
                 onClick={() => openFile(file)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  handleMenuClick(e, file.name);
+                }}
               >
                 <div className="file-row-left">
                   <svg 
@@ -215,7 +262,7 @@ export default function Sidebar({
                     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                     <polyline points="14 2 14 8 20 8" />
                   </svg>
-                  <span className="file-row-name">{file.name}</span>
+                  <span className="file-row-name" title={file.name}>{file.name}</span>
                 </div>
 
                 {/* Three-dots menu button */}
@@ -260,37 +307,39 @@ export default function Sidebar({
       </div>
 
       {/* Recent Files Section */}
-      <div className="sidebar-recent-section">
-        <div className="recent-header">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="10"/>
-            <polyline points="12 6 12 12 16 14"/>
-          </svg>
-          <span>Recent Files</span>
-        </div>
+      {recentFiles.length > 0 && (
+        <div className="sidebar-recent-section">
+          <div className="recent-header">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="10"/>
+              <polyline points="12 6 12 12 16 14"/>
+            </svg>
+            <span>Recent Files</span>
+          </div>
 
-        <div className="recent-list">
-          {recentFiles.map(fileName => {
-            const isMatch = activeFileName === fileName;
-            return (
-              <div 
-                key={`recent-${fileName}`}
-                className={`recent-item ${isMatch ? 'active' : ''}`}
-                onClick={() => {
-                  const target = files.find(f => f.name === fileName);
-                  if (target) openFile(target);
-                }}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <polyline points="14 2 14 8 20 8" />
-                </svg>
-                <span>{fileName}</span>
-              </div>
-            );
-          })}
+          <div className="recent-list">
+            {recentFiles.map(fileName => {
+              const isMatch = activeFileName === fileName;
+              return (
+                <div 
+                  key={`recent-${fileName}`}
+                  className={`recent-item ${isMatch ? 'active' : ''}`}
+                  onClick={() => {
+                    const target = files.find(f => f.name === fileName);
+                    if (target) openFile(target);
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                  </svg>
+                  <span title={fileName}>{fileName}</span>
+                </div>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
     </aside>
   );
 }

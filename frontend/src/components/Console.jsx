@@ -15,7 +15,10 @@ export default function Console({
   clearErrors,
   executionStats,
   consoleSize,
-  setConsoleSize
+  setConsoleSize,
+  consoleHeight,
+  theme = 'light',
+  onOpenAiDebug
 }) {
   const [copiedStates, setCopiedStates] = useState({ input: false, output: false, errors: false });
 
@@ -23,17 +26,17 @@ export default function Console({
     if (text === undefined || text === null) return;
     navigator.clipboard.writeText(text.toString()).catch(() => {});
     setCopiedStates(prev => ({ ...prev, [type]: true }));
-    setTimeout(() => setCopiedStates(prev => ({ ...prev, [type]: false })), 2000);
+    setTimeout(() => setCopiedStates(prev => ({ ...prev, [type]: false })), 1500);
   };
 
-  const toggleConsoleExpand = () => {
-    if (consoleSize === 'collapsed') {
-      setConsoleSize('normal');
-    } else if (consoleSize === 'normal') {
-      setConsoleSize('expanded');
-    } else {
-      setConsoleSize('normal');
-    }
+  const handleMinimize = (e) => {
+    e.stopPropagation();
+    setConsoleSize(prev => prev === 'collapsed' ? 'normal' : 'collapsed');
+  };
+
+  const handleMaximize = (e) => {
+    e.stopPropagation();
+    setConsoleSize(prev => prev === 'expanded' ? 'normal' : 'expanded');
   };
 
   const commonEditorOptions = {
@@ -54,37 +57,28 @@ export default function Console({
     padding: { top: 10 },
     wordWrap: 'on',
     contextmenu: false,
+    automaticLayout: true,
   };
 
   return (
-    <div className={`console-card size-${consoleSize}`}>
+    <div 
+      className={`console-card size-${consoleSize}`}
+      style={consoleSize === 'normal' ? { height: `${consoleHeight}px` } : {}}
+    >
       {/* Console Tab Header */}
       <div className="console-header">
         <div className="console-tabs-group">
-          {/* Input Tab */}
+          {/* Console Tab */}
           <button 
-            className={`console-tab-item ${activeTab === 'input' ? 'active' : ''}`}
-            onClick={() => setActiveTab('input')}
-            title="Standard Input"
+            className={`console-tab-item ${activeTab === 'input' || activeTab === 'console' ? 'active' : ''}`}
+            onClick={() => setActiveTab('console')}
+            title="Console (Input & Output)"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
               <polyline points="14 2 14 8 20 8" />
             </svg>
-            <span>Input</span>
-          </button>
-
-          {/* Output Tab */}
-          <button 
-            className={`console-tab-item ${activeTab === 'output' ? 'active' : ''}`}
-            onClick={() => setActiveTab('output')}
-            title="Standard Output"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="10"/>
-              <polyline points="12 6 12 12 16 14"/>
-            </svg>
-            <span>Output</span>
+            <span>Console</span>
           </button>
 
           {/* Errors Tab */}
@@ -118,18 +112,29 @@ export default function Console({
             <span>Clear All</span>
           </button>
 
-          {/* Expand / Collapse Console Button */}
+          {/* Minimize Console Button */}
           <button 
             className="console-icon-btn"
-            onClick={toggleConsoleExpand}
-            title={consoleSize === 'collapsed' ? 'Restore Console' : consoleSize === 'expanded' ? 'Normalize Console' : 'Expand Console'}
+            onClick={handleMinimize}
+            title={consoleSize === 'collapsed' ? 'Restore Console' : 'Minimize Console (Full Code View)'}
           >
             {consoleSize === 'collapsed' ? (
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="18 15 12 9 6 15"/></svg>
-            ) : consoleSize === 'expanded' ? (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="6 9 12 15 18 9"/></svg>
             ) : (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/></svg>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            )}
+          </button>
+
+          {/* Maximize / Restore Console Button */}
+          <button 
+            className="console-icon-btn"
+            onClick={handleMaximize}
+            title={consoleSize === 'expanded' ? 'Restore Console Height' : 'Maximize Console'}
+          >
+            {consoleSize === 'expanded' ? (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
             )}
           </button>
         </div>
@@ -168,7 +173,7 @@ export default function Console({
                 language="plaintext"
                 value={input}
                 onChange={(val) => setInput(val || '')}
-                theme="quantum-light"
+                theme={theme === 'dark' ? 'quantum-dark' : 'quantum-light'}
                 options={{
                   ...commonEditorOptions,
                   readOnly: false,
@@ -213,6 +218,22 @@ export default function Console({
               </div>
             </div>
 
+            {activeTab === 'errors' && error && onOpenAiDebug && (
+              <div className="console-ai-hint-bar">
+                <div className="console-ai-hint-text">
+                  <span className="ai-hint-sparkle">✦</span>
+                  <span>Execution error detected. Let AI diagnose the root cause and provide a fix.</span>
+                </div>
+                <button 
+                  className="console-ai-hint-btn" 
+                  onClick={() => onOpenAiDebug('debug')}
+                  title="Open Quantum AI to diagnose this error"
+                >
+                  Explain Error
+                </button>
+              </div>
+            )}
+
             <div className={`console-box-container ${activeTab === 'errors' && error ? 'error-mode' : ''}`}>
               {isRunning ? (
                 <div className="console-output-content" style={{padding: '10px 14px'}}>
@@ -222,8 +243,8 @@ export default function Console({
                 <Editor
                   height="100%"
                   language="plaintext"
-                  value={activeTab === 'errors' ? (error || 'No errors encountered.') : (output || 'Ready for execution.')}
-                  theme="quantum-light"
+                  value={activeTab === 'errors' ? (error || 'No errors encountered.') : (output !== undefined && output !== null && output !== '' ? output : 'Ready for execution.')}
+                  theme={theme === 'dark' ? 'quantum-dark' : 'quantum-light'}
                   options={{
                     ...commonEditorOptions,
                     readOnly: true,

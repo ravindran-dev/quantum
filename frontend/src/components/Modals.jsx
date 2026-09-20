@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
+import { auth } from '../firebase';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, updateProfile } from 'firebase/auth';
+import { getBackendUrl } from '../utils/apiConfig';
 
-const BACKEND_URL = 'http://localhost:5000';
+const BACKEND_URL = getBackendUrl();
 
 // 1. Authentication Modal (Sign In / Register)
 export function AuthModal({ onClose, onAuthSuccess }) {
@@ -10,26 +13,69 @@ export function AuthModal({ onClose, onAuthSuccess }) {
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [error, setError] = useState('');
+  const [errorDetail, setErrorDetail] = useState(null);
   const [loading, setLoading] = useState(false);
+
+  const parseAuthError = (err, isReg) => {
+    const code = err?.code || '';
+    if (code === 'auth/invalid-credential' || code === 'auth/user-not-found' || code === 'auth/wrong-password') {
+      return isReg 
+        ? { message: 'Invalid credentials provided.', action: null }
+        : { message: 'Account not found or invalid password.', action: 'Create Account', targetMode: true };
+    }
+    if (code === 'auth/email-already-in-use') {
+      return { message: 'An account already exists with this email.', action: 'Sign In', targetMode: false };
+    }
+    if (code === 'auth/weak-password') {
+      return { message: 'Password must be at least 6 characters.', action: null };
+    }
+    if (code === 'auth/invalid-email') {
+      return { message: 'Please enter a valid email address.', action: null };
+    }
+    return {
+      message: err?.message ? err.message.replace(/^Firebase:\s*/i, '').replace(/\s*\([^)]*\)\.?$/, '') : 'Authentication failed.',
+      action: null
+    };
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setErrorDetail(null);
     setLoading(true);
 
-    const endpoint = isRegister ? `${BACKEND_URL}/api/auth/register` : `${BACKEND_URL}/api/auth/login`;
-    const payload = isRegister ? { email, password, name } : { email, password };
-
     try {
-      const res = await axios.post(endpoint, payload);
-      if (res.data?.success && res.data.user) {
-        onAuthSuccess(res.data.user);
-        onClose();
+      let userCredential;
+      if (isRegister) {
+        userCredential = await createUserWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+        await updateProfile(userCredential.user, { displayName: name.trim() || 'Developer' });
+        try {
+          const token = await userCredential.user.getIdToken();
+          await axios.post(`${BACKEND_URL}/api/auth/profile`, {
+            email: userCredential.user.email,
+            name: name.trim() || 'Developer',
+            bio: ''
+          }, { headers: { Authorization: `Bearer ${token}` } });
+        } catch (_) {}
       } else {
-        setError(res.data?.message || 'Authentication failed');
+        userCredential = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
       }
+
+      const userData = {
+        uid: userCredential.user.uid,
+        email: userCredential.user.email,
+        name: userCredential.user.displayName || (isRegister ? name.trim() : 'Developer') || 'Developer',
+        bio: ''
+      };
+
+      if (onAuthSuccess) {
+        onAuthSuccess(userData);
+      }
+      onClose();
     } catch (err) {
-      setError(err.response?.data?.message || 'Server error. Please verify backend connection.');
+      const parsed = parseAuthError(err, isRegister);
+      setError(parsed.message);
+      setErrorDetail(parsed);
     } finally {
       setLoading(false);
     }
@@ -60,7 +106,24 @@ export function AuthModal({ onClose, onAuthSuccess }) {
           </button>
         </div>
 
-        {error && <div className="modal-error-banner">{error}</div>}
+        {error && (
+          <div className="modal-error-banner">
+            <span>{error}</span>
+            {errorDetail?.action && (
+              <button
+                type="button"
+                className="modal-error-action-btn"
+                onClick={() => {
+                  setIsRegister(errorDetail.targetMode);
+                  setError('');
+                  setErrorDetail(null);
+                }}
+              >
+                {errorDetail.action} →
+              </button>
+            )}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="modal-body">
           {isRegister && (
@@ -101,100 +164,6 @@ export function AuthModal({ onClose, onAuthSuccess }) {
             <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
             <button type="submit" className="run-btn" disabled={loading}>
               {loading ? 'Processing...' : isRegister ? 'Create Account' : 'Sign In'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}
-
-// 2. Change Password Modal
-export function ChangePasswordModal({ userEmail, onClose, onSuccess }) {
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (newPassword !== confirmPassword) {
-      setError('New passwords do not match');
-      return;
-    }
-    if (newPassword.length < 4) {
-      setError('Password must be at least 4 characters');
-      return;
-    }
-
-    setLoading(true);
-    setError('');
-
-    try {
-      const res = await axios.post(`${BACKEND_URL}/api/auth/change-password`, {
-        email: userEmail,
-        currentPassword,
-        newPassword
-      });
-      if (res.data?.success) {
-        onSuccess('Password updated successfully');
-        onClose();
-      } else {
-        setError(res.data?.message || 'Failed to update password');
-      }
-    } catch (err) {
-      setError(err.response?.data?.message || 'Failed to update password');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h3>Change Password</h3>
-          <button className="modal-close" onClick={onClose}>✕</button>
-        </div>
-
-        {error && <div className="modal-error-banner">{error}</div>}
-
-        <form onSubmit={handleSubmit} className="modal-body">
-          <div className="setting-row-block">
-            <label>Current Password</label>
-            <input 
-              type="password" 
-              value={currentPassword} 
-              onChange={(e) => setCurrentPassword(e.target.value)} 
-              required 
-            />
-          </div>
-          <div className="setting-row-block">
-            <label>New Password</label>
-            <input 
-              type="password" 
-              value={newPassword} 
-              onChange={(e) => setNewPassword(e.target.value)} 
-              required 
-              minLength={4}
-            />
-          </div>
-          <div className="setting-row-block">
-            <label>Confirm New Password</label>
-            <input 
-              type="password" 
-              value={confirmPassword} 
-              onChange={(e) => setConfirmPassword(e.target.value)} 
-              required 
-              minLength={4}
-            />
-          </div>
-
-          <div className="modal-footer">
-            <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
-            <button type="submit" className="run-btn" disabled={loading}>
-              {loading ? 'Updating...' : 'Update Password'}
             </button>
           </div>
         </form>
@@ -382,6 +351,7 @@ export function RenameFileDialog({ oldName, onClose, onRename, existingFiles = [
 
 // 6. Comprehensive History & Code Comparison Center
 export function HistoryCenterModal({
+  userUid,
   userEmail,
   activeFileName,
   activeCode,
@@ -405,8 +375,8 @@ export function HistoryCenterModal({
     try {
       setLoading(true);
       const [histRes, impRes] = await Promise.all([
-        axios.get(`${BACKEND_URL}/api/history/${encodeURIComponent(userEmail)}`),
-        axios.get(`${BACKEND_URL}/api/import-history/${encodeURIComponent(userEmail)}`)
+        axios.get(`${BACKEND_URL}/api/history/${userUid}/default`),
+        axios.get(`${BACKEND_URL}/api/import-history/${userUid}/default`)
       ]);
       setHistory(histRes.data.history || []);
       setImportHistory(impRes.data.history || []);
@@ -419,7 +389,7 @@ export function HistoryCenterModal({
 
   useEffect(() => {
     fetchAllHistory();
-  }, [userEmail]);
+  }, [userUid]);
 
   // Trigger Diff comparison
   const handleCompare = async (snapshot) => {
@@ -429,7 +399,7 @@ export function HistoryCenterModal({
 
     try {
       const res = await axios.post(`${BACKEND_URL}/api/code-compare`, {
-        email: userEmail,
+        uid: userUid,
         filename: snapshot.filename || activeFileName,
         v1: snapshot.code,
         v2: activeCode,
@@ -456,7 +426,7 @@ export function HistoryCenterModal({
     e.stopPropagation();
     if (!window.confirm("Delete this history snapshot?")) return;
     try {
-      await axios.delete(`${BACKEND_URL}/api/history/${encodeURIComponent(userEmail)}/${id}`);
+      await axios.delete(`${BACKEND_URL}/api/history/${userUid}/default/${id}`);
       setHistory(prev => prev.filter(item => item.id !== id));
       showToast("History entry deleted");
     } catch (err) {
@@ -656,32 +626,28 @@ export function HistoryCenterModal({
 export function ProfileDropdown({
   user,
   onClose,
-  onOpenEditProfile,
-  onOpenChangePassword,
   onOpenHistory,
   onOpenSettings,
   onOpenShortcuts,
-  onOpenHelp,
-  onOpenAbout,
   onToggleTheme,
   currentTheme,
   onSignOut,
   onSignIn,
   onOpenAuthPortal
 }) {
-  const isGuest = !user.email || user.email === 'guest@quantum.ide';
+  const isGuest = !user?.email || user?.email === 'guest@quantum.ide';
 
   return (
     <div className="profile-dropdown-menu" onClick={(e) => e.stopPropagation()}>
       {/* User Header */}
       <div className="profile-menu-header">
         <div className="profile-menu-avatar">
-          {user.name ? user.name.charAt(0).toUpperCase() : 'D'}
+          {user?.name ? user.name.charAt(0).toUpperCase() : user?.email ? user.email.charAt(0).toUpperCase() : 'G'}
         </div>
         <div className="profile-menu-info">
-          <div className="profile-menu-name">{user.name || 'Developer'}</div>
-          <div className="profile-menu-email">{user.email || 'guest@quantum.ide'}</div>
-          <div className="profile-menu-badge">{isGuest ? 'Guest Account' : 'Authenticated Pro Tier'}</div>
+          <div className="profile-menu-name">{user?.name || 'Guest Developer'}</div>
+          <div className="profile-menu-email">{user?.email || 'guest@quantum.ide'}</div>
+          <div className="profile-menu-badge">{isGuest ? 'Guest Mode' : 'Authenticated Pro Tier'}</div>
         </div>
       </div>
 
@@ -705,18 +671,6 @@ export function ProfileDropdown({
           <span>History & Comparisons</span>
         </button>
 
-        <button className="profile-menu-item" onClick={() => { onClose(); onOpenEditProfile(); }}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-          <span>Edit Profile</span>
-        </button>
-
-        {!isGuest && (
-          <button className="profile-menu-item" onClick={() => { onClose(); onOpenChangePassword(); }}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <span>Change Password</span>
-          </button>
-        )}
-
         <button className="profile-menu-item" onClick={() => { onClose(); onOpenSettings('editor'); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           <span>Preferences</span>
@@ -730,18 +684,6 @@ export function ProfileDropdown({
         <button className="profile-menu-item" onClick={() => { onClose(); onOpenShortcuts(); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h8M6 16h.001M18 16h.001"/></svg>
           <span>Keyboard Shortcuts</span>
-        </button>
-
-        <div className="profile-menu-divider" />
-
-        <button className="profile-menu-item" onClick={() => { onClose(); onOpenHelp(); }}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
-          <span>Help & Documentation</span>
-        </button>
-
-        <button className="profile-menu-item" onClick={() => { onClose(); onOpenAbout(); }}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          <span>About QuantumIDE</span>
         </button>
 
         <div className="profile-menu-divider" />
@@ -1058,100 +1000,193 @@ export function AboutModal({ onClose }) {
   );
 }
 
-// 13. Share Modal
-export function ShareModal({ shareUrl, isGenerating, onClose, onCopy }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    onCopy(shareUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
+// 14. Debug Diagnostics Modal (AI Debugger)
+export function DebugModal({ diagnosticResult, isLoading, onClose, onApplyFix }) {
+  const diag = diagnosticResult?.diagnostic;
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h3>Share Project</h3>
+          <h3><span style={{color: 'var(--accent-blue)'}}>✦</span> AI Debugger</h3>
           <button className="modal-close" onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
-          <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '12px' }}>
-            Anyone with this link can view and run your code with the preserved STDIN input:
-          </p>
-          {isGenerating ? (
-            <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px' }}>
-              Generating shareable project URL...
+          {isLoading ? (
+            <div style={{ padding: '30px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px' }}>
+              <div style={{ marginBottom: '10px' }}>
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--accent-blue)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="spinning-icon">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
+                </svg>
+              </div>
+              Analyzing code context and runtime outputs...
+            </div>
+          ) : diag ? (
+            <div className="ai-debug-results">
+              <div className="ai-debug-section">
+                <h4>Problem Detected</h4>
+                <p>{diag.problem}</p>
+                <span className="diag-pos" style={{marginTop: '4px', display: 'inline-block'}}>Location: {diag.location}</span>
+              </div>
+              
+              <div className="ai-debug-section">
+                <h4>Root Cause Analysis</h4>
+                <p>{diag.why}</p>
+              </div>
+
+              <div className="ai-debug-section">
+                <h4>Suggested Fix</h4>
+                <p>{diag.suggestedFix}</p>
+              </div>
+
+              <div className="ai-debug-section">
+                <h4>Detailed Explanation</h4>
+                <p style={{fontSize: '13px', color: 'var(--text-secondary)'}}>{diag.explanation}</p>
+              </div>
             </div>
           ) : (
-            <div className="share-input-row">
-              <input type="text" readOnly value={shareUrl} className="share-input" />
-              <button className="run-btn" onClick={handleCopy}>
-                {copied ? 'Copied!' : 'Copy'}
-              </button>
+            <div style={{ padding: '20px', color: 'var(--text-secondary)' }}>
+              {diagnosticResult?.error || 'No diagnostic information available.'}
             </div>
           )}
         </div>
-        <div className="modal-footer">
+        <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
           <button className="btn-secondary" onClick={onClose}>Close</button>
+          {diag?.correctedCode && (
+            <button 
+              className="run-btn" 
+              style={{ background: '#0ea5e9', color: '#ffffff', border: '1px solid #38bdf8' }} 
+              onClick={() => {
+                onApplyFix(diag.correctedCode);
+                onClose();
+              }}
+            >
+              ✨ Apply AI Fix
+            </button>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-// 14. Debug Diagnostics Modal
-export function DebugModal({ diagnosticResult, isLoading, onClose, onRunNow }) {
+// 12. Unsaved Changes Confirmation Modal
+export function UnsavedChangesModal({ fileName, onSaveAndClose, onDiscardAndClose, onCancel }) {
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-overlay" onClick={onCancel}>
+      <div className="modal-card unsaved-changes-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '420px' }}>
         <div className="modal-header">
-          <h3>Quantum Diagnostic Debugger</h3>
-          <button className="modal-close" onClick={onClose}>✕</button>
+          <h3>Unsaved Changes</h3>
+          <button className="modal-close" onClick={onCancel}>✕</button>
         </div>
-        <div className="modal-body">
-          {isLoading ? (
-            <div style={{ padding: '30px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px' }}>
-              Running static analysis and compiler diagnostics (-Wall -Wextra)...
-            </div>
-          ) : diagnosticResult ? (
-            <div>
-              <div className={`debug-summary-banner ${diagnosticResult.diagnostics?.length === 0 ? 'clean' : 'has-issues'}`}>
-                {diagnosticResult.summary}
-              </div>
-
-              {diagnosticResult.diagnostics && diagnosticResult.diagnostics.length > 0 && (
-                <div className="diagnostics-list">
-                  {diagnosticResult.diagnostics.map((diag, idx) => (
-                    <div key={idx} className={`diag-item ${diag.type}`}>
-                      <div className="diag-header">
-                        <span className="diag-badge">{diag.type.toUpperCase()}</span>
-                        {diag.line && <span className="diag-pos">Line {diag.line}{diag.col ? `, Col ${diag.col}` : ''}</span>}
-                      </div>
-                      <div className="diag-msg">{diag.message}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div style={{ marginTop: '14px' }}>
-                <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Raw Compiler Diagnostic Output:
-                </div>
-                <pre className="debug-raw-output">{diagnosticResult.raw}</pre>
-              </div>
-            </div>
-          ) : (
-            <div>No diagnostic information available.</div>
-          )}
+        <div className="modal-body" style={{ padding: '16px 20px' }}>
+          <p style={{ margin: '0 0 8px 0', fontSize: '14px', color: 'var(--text-primary)' }}>
+            Do you want to save the changes you made to <strong>{fileName}</strong>?
+          </p>
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)' }}>
+            Your changes will be lost if you don't save them.
+          </p>
         </div>
-        <div className="modal-footer">
-          <button className="btn-secondary" onClick={onClose}>Close</button>
-          <button className="run-btn" onClick={() => { onClose(); onRunNow(); }}>
-            Proceed & Execute
+        <div className="modal-footer" style={{ gap: '8px', justifyContent: 'flex-end' }}>
+          <button 
+            type="button"
+            className="btn-secondary" 
+            onClick={onCancel} 
+            style={{ cursor: 'pointer', padding: '7px 16px', borderRadius: '4px' }}
+          >
+            Cancel
+          </button>
+          <button 
+            type="button"
+            className="btn-danger-outline" 
+            onClick={onDiscardAndClose} 
+            style={{ 
+              cursor: 'pointer', 
+              padding: '7px 16px', 
+              borderRadius: '4px', 
+              border: '1px solid #ef4444', 
+              color: '#ef4444', 
+              background: 'rgba(239, 68, 68, 0.08)',
+              fontWeight: 500
+            }}
+          >
+            Don't Save
+          </button>
+          <button 
+            type="button"
+            className="btn-primary" 
+            onClick={onSaveAndClose} 
+            style={{ 
+              cursor: 'pointer', 
+              padding: '7px 18px', 
+              borderRadius: '4px', 
+              background: '#0ea5e9', 
+              color: '#ffffff', 
+              border: '1px solid #38bdf8', 
+              fontWeight: 600,
+              boxShadow: '0 1px 3px rgba(14, 165, 233, 0.3)'
+            }}
+          >
+            Save
           </button>
         </div>
       </div>
     </div>
   );
 }
+
+// 13. Delete File Confirmation Modal
+export function DeleteConfirmationModal({ fileName, onConfirm, onCancel }) {
+  return (
+    <div className="modal-overlay" onClick={onCancel}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '420px' }}>
+        <div className="modal-header">
+          <h3 style={{ color: '#ef4444', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M3 6h18m-2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+            </svg>
+            Delete File
+          </h3>
+          <button className="modal-close" onClick={onCancel}>✕</button>
+        </div>
+        <div className="modal-body" style={{ padding: '16px 20px' }}>
+          <p style={{ margin: '0 0 8px 0', fontSize: '14px', color: 'var(--text-primary)' }}>
+            Are you sure you want to delete <strong>{fileName}</strong>?
+          </p>
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)' }}>
+            This will permanently remove the file from both local workspace and cloud persistence.
+          </p>
+        </div>
+        <div className="modal-footer" style={{ gap: '8px', justifyContent: 'flex-end' }}>
+          <button 
+            type="button" 
+            className="btn-secondary" 
+            onClick={onCancel}
+            style={{ cursor: 'pointer', padding: '7px 16px', borderRadius: '4px' }}
+          >
+            Cancel
+          </button>
+          <button 
+            type="button" 
+            className="btn-danger" 
+            onClick={onConfirm}
+            style={{ 
+              cursor: 'pointer', 
+              padding: '7px 18px', 
+              borderRadius: '4px', 
+              background: '#ef4444', 
+              color: '#ffffff', 
+              border: '1px solid #dc2626', 
+              fontWeight: 600,
+              boxShadow: '0 1px 4px rgba(239, 68, 68, 0.4)'
+            }}
+          >
+            Delete File
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
