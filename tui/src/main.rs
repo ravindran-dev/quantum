@@ -1,0 +1,227 @@
+mod ai;
+mod app;
+mod design;
+mod editor;
+mod jobs;
+mod text_input;
+mod ui;
+mod workspace;
+
+use app::App;
+use crossterm::{
+    cursor::{SetCursorStyle, Show},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{backend::CrosstermBackend, Terminal};
+use std::{
+    env,
+    io::{self, IsTerminal},
+    path::PathBuf,
+    process::Command,
+    time::Duration,
+};
+
+struct TerminalGuard;
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            Show,
+            SetCursorStyle::DefaultUserShape,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+struct KittyKeys(bool);
+impl KittyKeys {
+    fn enable(&mut self) -> io::Result<()> {
+        if env::var_os("KITTY_WINDOW_ID").is_some()
+            && env::var("TERM").is_ok_and(|term| term == "xterm-kitty")
+        {
+            execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+            self.0 = true;
+        }
+        Ok(())
+    }
+    fn disable(&mut self) -> io::Result<()> {
+        if self.0 {
+            execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+            self.0 = false;
+        }
+        Ok(())
+    }
+}
+impl Drop for KittyKeys {
+    fn drop(&mut self) {
+        let _ = self.disable();
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args_os().skip(1);
+    let mut target = None;
+    let mut ascii = false;
+    for arg in &mut args {
+        if arg == "--help" || arg == "-h" {
+            println!("QuantumIDE TUI\nUsage: quantumide [--ascii] [directory-or-file]\nF1 opens the command palette. Ctrl+Q quits.");
+            return Ok(());
+        }
+        if arg == "--ascii" {
+            ascii = true;
+        } else if target.replace(PathBuf::from(arg)).is_some() {
+            return Err("Specify one workspace directory or source file".into());
+        }
+    }
+    let target = target.unwrap_or(env::current_dir()?).canonicalize()?;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("QuantumIDE needs an interactive terminal".into());
+    }
+    let root = if target.is_dir() {
+        target.clone()
+    } else {
+        target
+            .parent()
+            .ok_or("Missing workspace directory")?
+            .to_owned()
+    };
+    let mut app = App::new(workspace::Workspace::new(root)?);
+    if ascii {
+        app.ws.state.ascii = true;
+    }
+    if target.is_file() {
+        app.open(&target);
+    } else {
+        let file = app
+            .ws
+            .state
+            .recent
+            .iter()
+            .find(|p| p.is_file())
+            .or_else(|| {
+                app.ws
+                    .entries
+                    .iter()
+                    .filter(|e| !e.dir)
+                    .map(|e| &e.path)
+                    .find(|p| {
+                        matches!(
+                            editor::Language::of(p),
+                            editor::Language::Cpp
+                                | editor::Language::Python
+                                | editor::Language::Java
+                                | editor::Language::JavaScript
+                                | editor::Language::Rust
+                        )
+                    })
+            })
+            .cloned();
+        if let Some(path) = file {
+            app.open(&path);
+        }
+    }
+    terminal::enable_raw_mode()?;
+    let guard = TerminalGuard;
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(
+            io::stdout(),
+            Show,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+        previous_hook(info);
+    }));
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    let mut kitty_keys = KittyKeys(false);
+    kitty_keys.enable()?;
+    let mut screen = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut mouse = false;
+    let mut beam = false;
+    while !app.exit {
+        if let Some((path, position)) = app.neovim.take() {
+            kitty_keys.disable()?;
+            execute!(
+                io::stdout(),
+                Show,
+                SetCursorStyle::DefaultUserShape,
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            )?;
+            terminal::disable_raw_mode()?;
+            let status = Command::new("nvim")
+                .current_dir(&app.ws.root)
+                .arg("-c")
+                .arg(format!(
+                    "call cursor({}, {})",
+                    position.row + 1,
+                    position.byte + 1
+                ))
+                .arg("--")
+                .arg(&path)
+                .status();
+            terminal::enable_raw_mode()?;
+            execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+            kitty_keys.enable()?;
+            screen.clear()?;
+            mouse = false;
+            beam = false;
+            app.return_from_neovim(&path, status);
+        }
+        if app.ws.state.mouse != mouse {
+            mouse = app.ws.state.mouse;
+            if mouse {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?;
+            }
+        }
+        app.tick();
+        let insert_cursor = (matches!(app.focus, app::Focus::Ai | app::Focus::Input)
+            || app.focus == app::Focus::Editor && app.mode == app::Mode::Insert)
+            && app.overlay.is_none();
+        if insert_cursor != beam {
+            beam = insert_cursor;
+            execute!(
+                io::stdout(),
+                if beam {
+                    SetCursorStyle::SteadyBar
+                } else {
+                    SetCursorStyle::DefaultUserShape
+                }
+            )?;
+        }
+        screen.draw(|frame| ui::render(frame, &mut app))?;
+        if event::poll(Duration::from_millis(80))? {
+            match event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
+                Event::Mouse(e) => app.mouse(e),
+                Event::Paste(text) => app.paste(&text),
+                _ => {}
+            }
+        }
+    }
+    let saved = app.ws.persist();
+    kitty_keys.disable()?;
+    drop(guard);
+    saved?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

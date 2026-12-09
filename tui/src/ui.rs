@@ -1,0 +1,1548 @@
+use crate::{
+    ai::{standalone_edit_json, Reply, Turn},
+    app::{App, Confirm, Dialog, Focus, Hitboxes, Mode, NAV},
+    design::Design,
+    editor::{filename, glyph_width, Language, Position, TAB_SIZE},
+    jobs::Phase,
+    text_input::TextInput,
+};
+use ratatui::{
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    Frame,
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub fn render(f: &mut Frame, app: &mut App) {
+    let all = f.area();
+    let d = Design::new(app.ws.state.ascii);
+    app.hits = Hitboxes::default();
+    f.render_widget(Block::default().style(d.base()), all);
+    if all.width < 60 || all.height < 18 {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from("QuantumIDE TUI"),
+                Line::from("Resize to at least 60 columns × 18 rows."),
+                Line::from("Ctrl+Q  Quit"),
+            ])
+            .alignment(Alignment::Center)
+            .style(d.panel()),
+            Rect::new(
+                all.x,
+                all.y + all.height.saturating_sub(3) / 2,
+                all.width,
+                all.height.min(3),
+            ),
+        );
+        return;
+    }
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(all);
+    header_bar(f, header, app, &d);
+    status_bar(f, status, app, &d);
+    let wide = all.width >= 120;
+    let compact = all.width >= 90;
+    let nav_labels = all.width >= 100;
+    let rail = if nav_labels {
+        20
+    } else if compact || app.focus == Focus::Rail {
+        4
+    } else {
+        0
+    };
+    let show_tree = app.tree_open && (compact || app.focus == Focus::Tree);
+    let tree = if show_tree {
+        if wide {
+            32
+        } else if compact {
+            23
+        } else {
+            21
+        }
+    } else {
+        0
+    };
+    let [rail_area, work] =
+        Layout::horizontal([Constraint::Length(rail), Constraint::Min(1)]).areas(body);
+    if rail > 0 {
+        navigation(f, rail_area, app, &d, nav_labels);
+    }
+    let show_console = app.console.open
+        && (compact || matches!(app.focus, Focus::Input | Focus::Output))
+        && (app.focus != Focus::Ai || all.height >= 25);
+    let console_height = if show_console {
+        (all.height / 4).clamp(6, 12)
+    } else {
+        0
+    };
+    let [upper, console_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(console_height)]).areas(work);
+    let [tree_area, editor_area] =
+        Layout::horizontal([Constraint::Length(tree), Constraint::Min(1)]).areas(upper);
+    if tree > 0 {
+        explorer(f, tree_area, app, &d);
+    }
+    let show_ai = app.ai.open && (app.focus == Focus::Ai || editor_area.width >= 88);
+    if show_ai {
+        if editor_area.width >= 88 {
+            let ai_width = (editor_area.width / 2).min(86);
+            let [code, chat] =
+                Layout::horizontal([Constraint::Min(1), Constraint::Length(ai_width)])
+                    .areas(editor_area);
+            editor(f, code, app, &d);
+            ai_panel(f, chat, app, &d);
+        } else {
+            ai_panel(f, editor_area, app, &d);
+        }
+    } else {
+        editor(f, editor_area, app, &d);
+    }
+    if console_height > 0 {
+        console(f, console_area, app, &d);
+    }
+    if matches!(
+        app.overlay.as_ref().map(|p| &p.dialog),
+        Some(Dialog::AiReview(_))
+    ) {
+        ai_review(f, all, app, &d);
+    } else if app.overlay.is_some() {
+        overlay(f, all, app, &d);
+    }
+}
+fn line_box<'a>(text: impl Into<String>, color: Color) -> Span<'a> {
+    Span::styled(text.into(), Style::default().fg(color))
+}
+fn divider(d: &Design) -> Span<'static> {
+    line_box(d.glyph("  │  ", "  |  "), d.border)
+}
+fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
+    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let ascii = ["|", "/", "-", "\\"];
+    let spin = if d.ascii {
+        ascii[app.frame % ascii.len()]
+    } else {
+        spinner[app.frame % spinner.len()]
+    };
+    let (glyph, phase) = match app.phase() {
+        Phase::Ready => (d.glyph("●", "*"), "Ready"),
+        Phase::Compiling => (spin, "Compiling"),
+        Phase::Running => (spin, "Running"),
+        Phase::Analyzing => (spin, "Analyzing"),
+        Phase::Completed => (d.glyph("✓", "+"), "Completed"),
+    };
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let path = home
+        .and_then(|h| {
+            app.ws
+                .root
+                .strip_prefix(h)
+                .ok()
+                .map(|p| format!("~/{}", p.display()))
+        })
+        .unwrap_or_else(|| app.ws.root.display().to_string());
+    let language = app.doc().map_or("Workspace", |doc| doc.language().label());
+    let fixed = " Q   QuantumIDE TUI".len()
+        + 3 * UnicodeWidthStr::width(d.glyph("  │  ", "  |  "))
+        + UnicodeWidthStr::width(language)
+        + UnicodeWidthStr::width(glyph)
+        + 1
+        + phase.len();
+    let space = usize::from(r.width.saturating_sub(1))
+        .saturating_sub(fixed)
+        .min(38);
+    let path = if space > 0 && UnicodeWidthStr::width(path.as_str()) > space {
+        format!("{}{}", clip(&path, space - 1), d.glyph("…", "~"))
+    } else {
+        clip(&path, space)
+    };
+    f.render_widget(d.block(Borders::BOTTOM, false), r);
+    let line = Line::from(vec![
+        Span::styled(
+            " Q ",
+            Style::default()
+                .fg(d.bg)
+                .bg(d.blue)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "  QuantumIDE",
+            Style::default().fg(d.text).add_modifier(Modifier::BOLD),
+        ),
+        line_box(" TUI", d.secondary),
+        divider(d),
+        line_box(path, d.secondary),
+        divider(d),
+        line_box(language, d.secondary),
+        divider(d),
+        line_box(format!("{glyph} "), d.blue),
+        line_box(phase, d.text),
+    ]);
+    f.render_widget(
+        Paragraph::new(line).style(d.panel()),
+        Rect::new(r.x + 1, r.y, r.width.saturating_sub(1), 1),
+    );
+}
+
+fn navigation(f: &mut Frame, r: Rect, app: &mut App, d: &Design, labels: bool) {
+    f.render_widget(d.block(Borders::RIGHT, false), r);
+    let active_item = active_navigation(app);
+    let pitch = if r.height >= 17 { 2 } else { 1 };
+    let group_separator = r.height >= 10;
+    let start = r.y + u16::from(r.height >= 9);
+    let (left, width) = if labels {
+        (r.x + 1, r.width.saturating_sub(3))
+    } else {
+        (r.x, r.width.saturating_sub(1))
+    };
+
+    for (index, (icon, label, fallback)) in NAV.iter().enumerate() {
+        let y = start + index as u16 * pitch + u16::from(group_separator && index >= 4);
+        if y >= r.bottom() || width == 0 {
+            break;
+        }
+        if index == 4 && group_separator {
+            let rule = d.glyph("─", "-").repeat(width.saturating_sub(2) as usize);
+            f.render_widget(
+                Paragraph::new(rule).style(d.panel().fg(d.border)),
+                Rect::new(left + 1, y - 1, width.saturating_sub(2), 1),
+            );
+        }
+        let rect = Rect::new(left, y, width, 1);
+        app.hits.rail.push(rect);
+        let active = active_item == Some(index);
+        let style = if active {
+            d.panel().bg(d.selection)
+        } else {
+            d.panel()
+        };
+        let icon_color = if active { d.blue } else { d.muted };
+        let text_color = if active { d.text } else { d.secondary };
+        let marker = if active { d.glyph("▎", "|") } else { " " };
+        let line = if labels {
+            Line::from(vec![
+                line_box(marker, d.blue),
+                line_box(format!(" {}  ", d.glyph(icon, fallback)), icon_color),
+                line_box(*label, text_color),
+            ])
+        } else {
+            Line::from(vec![
+                line_box(marker, d.blue),
+                line_box(d.glyph(icon, fallback), icon_color),
+            ])
+        };
+        f.render_widget(Paragraph::new(line).style(style), rect);
+    }
+    if labels && r.height >= 18 {
+        let hint = Line::from(vec![
+            line_box(" F1 ", d.secondary),
+            line_box("Commands", d.muted),
+        ]);
+        f.render_widget(
+            Paragraph::new(hint).style(d.panel()),
+            Rect::new(left, r.bottom() - 2, width, 1),
+        );
+    }
+}
+
+fn active_navigation(app: &App) -> Option<usize> {
+    if let Some(overlay) = &app.overlay {
+        match overlay.dialog {
+            Dialog::QuickOpen | Dialog::Search => return Some(1),
+            Dialog::Recent => return Some(2),
+            Dialog::History => return Some(3),
+            Dialog::Settings => return Some(5),
+            _ => {}
+        }
+    }
+    if app.focus == Focus::Rail {
+        return Some(app.nav);
+    }
+    if app.ai.open {
+        return Some(4);
+    }
+    app.tree_open.then_some(0)
+}
+fn explorer(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    let block = d.block(Borders::RIGHT, app.focus == Focus::Tree);
+    let interior = block.inner(r);
+    let inner = Rect::new(
+        interior.x + 1,
+        interior.y,
+        interior.width.saturating_sub(2),
+        interior.height,
+    );
+    f.render_widget(block, r);
+    if inner.width < 5 || inner.height < 4 {
+        return;
+    }
+    let [heading, search, tree] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(if inner.height >= 12 { 3 } else { 1 }),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    f.render_widget(
+        Paragraph::new("  EXPLORER").style(d.panel().add_modifier(Modifier::BOLD)),
+        heading,
+    );
+    let hint = Line::from(vec![
+        line_box(format!(" {} ", d.glyph("\u{f002}", "/")), d.muted),
+        line_box("Search files", d.secondary),
+        line_box(if r.width >= 29 { "  Ctrl+P" } else { "" }, d.muted),
+    ]);
+    app.hits.tree_search = search;
+    let search_widget = Paragraph::new(hint).style(d.panel());
+    if search.height == 3 {
+        f.render_widget(search_widget.block(d.block(Borders::ALL, false)), search);
+    } else {
+        f.render_widget(search_widget, search);
+    }
+    let root = Rect::new(tree.x, tree.y, tree.width, 1);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            line_box(format!(" {} ", d.glyph("⌄", "v")), d.secondary),
+            line_box(format!("{}/", filename(&app.ws.root)), d.text),
+        ]))
+        .style(d.panel()),
+        root,
+    );
+    let rows = Rect::new(
+        tree.x,
+        tree.y + 1,
+        tree.width,
+        tree.height.saturating_sub(1),
+    );
+    app.hits.tree = rows;
+    let height = rows.height as usize;
+    let first = app.tree_index.saturating_add(1).saturating_sub(height);
+    app.hits.tree_top = first;
+    for (i, entry) in app.ws.entries.iter().enumerate().skip(first).take(height) {
+        let depth = entry.depth.min(12);
+        let selected = i == app.tree_index;
+        let open = app.doc().is_some_and(|doc| doc.path == entry.path);
+        let style = if selected || open {
+            d.active()
+        } else {
+            d.panel()
+        };
+        let glyph = if entry.dir {
+            if app.ws.expanded.contains(&entry.path) {
+                d.glyph("⌄", "v")
+            } else {
+                d.glyph("›", ">")
+            }
+        } else {
+            d.glyph("·", "-")
+        };
+        let icon = if entry.dir {
+            d.glyph("\u{f07b}", "D")
+        } else {
+            Language::of(&entry.path).icon()
+        };
+        let name = filename(&entry.path) + if entry.dir { "/" } else { "" };
+        let dirty = app
+            .docs
+            .iter()
+            .any(|doc| doc.path == entry.path && doc.dirty);
+        let line = Line::from(vec![
+            line_box(format!(" {}", d.glyph("│ ", "| ").repeat(depth)), d.border),
+            line_box(
+                format!("{glyph} {icon:>2} "),
+                if selected || open { d.blue } else { d.muted },
+            ),
+            line_box(
+                name,
+                if selected || entry.dir {
+                    d.text
+                } else {
+                    d.secondary
+                },
+            ),
+            line_box(if dirty { d.glyph(" ●", " *") } else { "" }, d.blue),
+        ]);
+        f.render_widget(
+            Paragraph::new(line).style(style),
+            Rect::new(rows.x, rows.y + (i - first) as u16, rows.width, 1),
+        );
+    }
+}
+fn editor_tabs(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    let widths: Vec<_> = app
+        .docs
+        .iter()
+        .map(|doc| {
+            let name = doc.name();
+            let icon = doc.language().icon();
+            (UnicodeWidthStr::width(name.as_str()) + UnicodeWidthStr::width(icon) + 6).clamp(11, 32)
+        })
+        .collect();
+    let available = usize::from(r.width.saturating_sub(1));
+    let total = widths.iter().sum::<usize>() + widths.len() - 1;
+    let badge = if total > available {
+        format!(" +{} ", widths.len() - 1).len()
+    } else {
+        0
+    };
+    let badge = if available >= badge + 8 { badge } else { 0 };
+    let limit = available - badge;
+
+    let current = app.current;
+    let mut first = app.tab_start.min(current);
+    let mut used = widths[first..=current].iter().sum::<usize>() + current - first;
+    while used > limit && first < current {
+        used -= widths[first] + 1;
+        first += 1;
+    }
+    let mut end = current + 1;
+    while end < widths.len() && used + widths[end] < limit {
+        used += widths[end] + 1;
+        end += 1;
+    }
+    while first > 0 && used + widths[first - 1] < limit {
+        first -= 1;
+        used += widths[first] + 1;
+    }
+    app.tab_start = first;
+
+    let mut x = r.x + 1;
+    for (offset, &width) in widths[first..end].iter().enumerate() {
+        let i = first + offset;
+        let doc = &app.docs[i];
+        let width = width.min(limit) as u16;
+        let tab = Rect::new(x, r.y, width, 1);
+        app.hits.tabs.push((i, tab));
+        let active = i == current;
+        let style = d.panel().bg(if active { d.selection } else { d.panel });
+        let icon = if width >= 12 {
+            doc.language().icon()
+        } else {
+            ""
+        };
+        let icon = if d.ascii && icon == "··" {
+            "TX"
+        } else {
+            icon
+        };
+        let icon = if icon.is_empty() {
+            String::new()
+        } else {
+            format!("{icon} ")
+        };
+        let room = usize::from(width).saturating_sub(5 + UnicodeWidthStr::width(icon.as_str()));
+        let name = tab_name(&doc.name(), room, d);
+        let pad = room.saturating_sub(UnicodeWidthStr::width(name.as_str()));
+        let title = Line::from(vec![
+            Span::raw(" "),
+            line_box(icon, if active { d.blue } else { d.muted }),
+            line_box(name, if active { d.text } else { d.secondary }),
+            line_box(
+                if doc.dirty {
+                    d.glyph(" ●", " *")
+                } else {
+                    "  "
+                },
+                d.blue,
+            ),
+            Span::raw(" ".repeat(pad)),
+            line_box(
+                d.glyph("× ", "x "),
+                if active { d.text } else { d.secondary },
+            ),
+        ]);
+        f.render_widget(Paragraph::new(title).style(style), tab);
+        if active {
+            f.render_widget(
+                Paragraph::new(d.glyph("━", "=").repeat(usize::from(width)))
+                    .style(d.panel().fg(d.blue)),
+                Rect::new(tab.x, tab.y + 1, tab.width, 1),
+            );
+        }
+        x += width;
+        if i + 1 < end {
+            f.render_widget(
+                Paragraph::new(d.glyph("│", "|")).style(d.panel().fg(d.border)),
+                Rect::new(x, r.y, 1, 1),
+            );
+            x += 1;
+        }
+    }
+
+    if badge > 0 {
+        let hidden = widths.len() - (end - first);
+        let badge = badge as u16;
+        let rect = Rect::new(r.right() - badge, r.y, badge, 1);
+        app.hits.tab_overflow = rect;
+        f.render_widget(
+            Paragraph::new(format!(" +{hidden} "))
+                .alignment(Alignment::Right)
+                .style(d.panel().bg(d.raised).fg(d.secondary)),
+            rect,
+        );
+    }
+}
+
+fn tab_name(name: &str, width: usize, d: &Design) -> String {
+    if UnicodeWidthStr::width(name) <= width {
+        return clip(name, width);
+    }
+    let marker = d.glyph("…", "~");
+    let Some(room) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let suffix = name.rsplit_once('.').map(|(_, ext)| format!(".{ext}"));
+    if let Some(suffix) = suffix.filter(|ext| UnicodeWidthStr::width(ext.as_str()) + 1 < room) {
+        let left = clip(name, room - UnicodeWidthStr::width(suffix.as_str()));
+        format!("{left}{marker}{suffix}")
+    } else {
+        format!("{}{marker}", clip(name, room))
+    }
+}
+
+fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    if r.height < 3 || r.width < 8 {
+        return;
+    }
+    let [tabs, code] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(r);
+    f.render_widget(d.block(Borders::BOTTOM, false), tabs);
+    let count = app.docs.len();
+    if count == 0 {
+        let y = code.y + code.height.saturating_sub(5) / 2;
+        let message = vec![
+            Line::from(line_box("QuantumIDE", d.blue)),
+            Line::from(""),
+            Line::from("Open a workspace file to start editing"),
+            Line::from(line_box("Ctrl+P  Quick Open     F1  Commands", d.secondary)),
+        ];
+        f.render_widget(
+            Paragraph::new(message)
+                .alignment(Alignment::Center)
+                .style(d.base()),
+            Rect::new(
+                code.x,
+                y,
+                code.width,
+                code.height.saturating_sub(y - code.y),
+            ),
+        );
+        return;
+    }
+    editor_tabs(f, tabs, app, d);
+    let focus = app.focus == Focus::Editor && app.overlay.is_none();
+    let insert_cursor = focus && app.mode == Mode::Insert;
+    let line_digits = app.docs[app.current].lines.len().to_string().len().max(3);
+    // The leading sign cell is reserved even when the buffer has no diagnostics.
+    let gutter = (line_digits + 4) as u16;
+    app.hits.editor = code;
+    app.hits.gutter = gutter;
+    let doc = app.doc_mut().unwrap();
+    let width = code.width.saturating_sub(gutter) as usize;
+    let height = code.height as usize;
+    doc.ensure_visible(width, height);
+    let selection = doc.selection();
+    if insert_cursor && width > 0 && height > 0 {
+        let x = (doc.column() - doc.left).min(width - 1) as u16;
+        let y = (doc.cursor.row - doc.top).min(height - 1) as u16;
+        f.set_cursor_position((code.x + gutter + x, code.y + y));
+    }
+    for (index, line) in doc.lines.iter().enumerate().skip(doc.top).take(height) {
+        let is_line = index == doc.cursor.row;
+        let bg = if is_line { d.current_line } else { d.bg };
+        let y = code.y + (index - doc.top) as u16;
+        let mut spans = vec![Span::styled(
+            format!(" {:>g$} {} ", index + 1, d.glyph("│", "|"), g = line_digits),
+            Style::default()
+                .fg(if is_line { d.blue } else { d.muted })
+                .bg(bg),
+        )];
+        let styles = syntax(line, doc.language(), d);
+        let leading = line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let mut col = 0;
+        let mut shown = 0;
+        for (byte, glyph) in line.grapheme_indices(true) {
+            let w = glyph_width(glyph, col);
+            let start = col;
+            col += w;
+            if col <= doc.left {
+                continue;
+            }
+            if start >= doc.left + width || shown >= width {
+                break;
+            }
+            let mark = Position { row: index, byte };
+            let selected = selection.is_some_and(|(a, b)| a <= mark && mark < b);
+            let cursor = focus && !insert_cursor && mark == doc.cursor;
+            let style = Style::default()
+                .fg(if cursor { d.bg } else { styles[byte] })
+                .bg(if cursor {
+                    d.blue
+                } else if selected {
+                    d.selection
+                } else {
+                    bg
+                });
+            if glyph == "\t" || start < doc.left {
+                let visible = (col - doc.left.max(start)).min(width - shown);
+                spans.push(Span::styled(" ".repeat(visible), style));
+                shown += visible;
+            } else if w <= width - shown {
+                let symbol = if glyph.chars().any(char::is_control) {
+                    "�"
+                } else if glyph == " " && byte < leading && start > 0 && start % TAB_SIZE == 0 {
+                    d.glyph("│", "|")
+                } else {
+                    glyph
+                };
+                let st = if symbol != glyph && !cursor && !selected {
+                    style.fg(d.border)
+                } else {
+                    style
+                };
+                spans.push(Span::styled(symbol.to_owned(), st));
+                shown += w;
+            }
+        }
+        if focus && !insert_cursor && is_line && doc.cursor.byte == line.len() && shown < width {
+            spans.push(Span::styled(" ", Style::default().bg(d.blue)));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(bg).fg(d.text)),
+            Rect::new(code.x, y, code.width, 1),
+        );
+    }
+}
+
+fn syntax(line: &str, lang: Language, d: &Design) -> Vec<Color> {
+    let mut colors = vec![d.text; line.len()];
+    if matches!(lang, Language::Text | Language::Markdown) {
+        return colors;
+    }
+    let mut chars = line.char_indices().peekable();
+    let mut first = true;
+    while let Some((start, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let rem = &line[start..];
+        if rem.starts_with("//") || rem.starts_with("/*") || c == '#' && lang == Language::Python {
+            colors[start..].fill(d.muted);
+            break;
+        }
+        if c == '#' && first && lang == Language::Cpp {
+            colors[start..].fill(d.secondary);
+            if let Some(a) = line.find('<') {
+                colors[a..].fill(d.blue);
+            }
+            break;
+        }
+        first = false;
+        if ['\'', '"', '`'].contains(&c) {
+            let mut escaped = false;
+            let mut end = start + c.len_utf8();
+            for (i, ch) in chars.by_ref() {
+                end = i + ch.len_utf8();
+                if ch == c && !escaped {
+                    break;
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            colors[start..end].fill(d.secondary);
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' || c.is_ascii_digit() {
+            let mut end = start + c.len_utf8();
+            while let Some(&(i, ch)) = chars.peek() {
+                if !ch.is_alphanumeric() && ch != '_' {
+                    break;
+                }
+                end = i + ch.len_utf8();
+                chars.next();
+            }
+            let word = &line[start..end];
+            if KEYWORDS.contains(&word) || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                colors[start..end].fill(d.blue);
+            }
+        }
+    }
+    colors
+}
+const KEYWORDS: &[&str] = &[
+    "alignas",
+    "auto",
+    "bool",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "constexpr",
+    "continue",
+    "def",
+    "delete",
+    "double",
+    "elif",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "final",
+    "float",
+    "fn",
+    "for",
+    "from",
+    "function",
+    "if",
+    "impl",
+    "import",
+    "in",
+    "int",
+    "interface",
+    "let",
+    "long",
+    "match",
+    "mod",
+    "mut",
+    "namespace",
+    "new",
+    "None",
+    "null",
+    "nullptr",
+    "package",
+    "pass",
+    "private",
+    "protected",
+    "pub",
+    "public",
+    "raise",
+    "return",
+    "self",
+    "short",
+    "signed",
+    "static",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "trait",
+    "true",
+    "try",
+    "type",
+    "typename",
+    "unsigned",
+    "use",
+    "using",
+    "var",
+    "void",
+    "while",
+    "yield",
+    "String",
+    "vector",
+    "string",
+];
+fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    let [tabs, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(r);
+    let count = app
+        .console
+        .diagnostics
+        .lines()
+        .filter(|s| s.contains("error:") || s.contains("Error"))
+        .count();
+    let failed = app
+        .console
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.message == "Failed");
+    let count = count.max(usize::from(
+        failed && !app.console.diagnostics.trim().is_empty(),
+    ));
+    let outcome = app.console.outcome.as_ref().map_or(String::new(), |o| {
+        format!(
+            "{}  ·  {} ms{}",
+            o.message,
+            o.elapsed_ms,
+            o.code.map(|v| format!("  ·  exit {v}")).unwrap_or_default()
+        )
+    });
+    let tabs_line = Line::from(vec![
+        Span::styled(
+            " >_ CONSOLE ",
+            if !app.console.errors {
+                d.active()
+            } else {
+                d.panel()
+            },
+        ),
+        divider(d),
+        Span::styled(
+            format!("{} ERRORS ({count}) ", d.glyph("△", "!")),
+            if app.console.errors {
+                d.active()
+            } else {
+                d.panel()
+            },
+        ),
+        divider(d),
+        line_box(outcome, d.secondary),
+    ]);
+    f.render_widget(Paragraph::new(tabs_line).style(d.panel()), tabs);
+    app.hits.console_tabs = tabs;
+    let [input, output] =
+        Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)]).areas(body);
+    let input = r_inset(input, 0);
+    let output = r_inset(output, 1);
+    let label = |s| Span::styled(s, Style::default().fg(d.blue).add_modifier(Modifier::BOLD));
+    let a = d
+        .block(Borders::ALL, app.focus == Focus::Input)
+        .title(label(" STDIN "));
+    let b = d
+        .block(Borders::ALL, app.focus == Focus::Output)
+        .title(label(if app.console.errors {
+            " DIAGNOSTICS "
+        } else {
+            " STDOUT "
+        }));
+    let inner_a = a.inner(input);
+    let inner_b = b.inner(output);
+    f.render_widget(a, input);
+    f.render_widget(b, output);
+    app.hits.input = inner_a;
+    app.hits.output = inner_b;
+    text_input(
+        f,
+        inner_a,
+        &mut app.console.input,
+        d,
+        app.focus == Focus::Input && app.overlay.is_none(),
+        "Type or paste program input",
+    );
+    let text = if app.console.errors {
+        &app.console.diagnostics
+    } else {
+        &app.console.output
+    };
+    let output_lines = wrapped(text, inner_b.width);
+    let max = output_lines.len().saturating_sub(inner_b.height as usize);
+    app.console.scroll = app.console.scroll.min(max);
+    let start = max - app.console.scroll;
+    let color = if app.console.errors { d.error } else { d.text };
+    if text.is_empty() {
+        f.render_widget(
+            Paragraph::new(if app.console.errors {
+                "No diagnostics"
+            } else {
+                "F5  Run active file"
+            })
+            .style(Style::default().fg(d.muted).bg(d.panel)),
+            inner_b,
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(
+                output_lines
+                    .iter()
+                    .skip(start)
+                    .map(|s| Line::from(s.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+            .style(Style::default().fg(color).bg(d.panel)),
+            inner_b,
+        );
+    }
+}
+fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
+    let mode = match app.mode {
+        Mode::Normal => " NORMAL ",
+        Mode::Insert => " INSERT ",
+        Mode::Visual => " VISUAL ",
+    };
+    let mut text = vec![Span::styled(
+        mode,
+        Style::default()
+            .bg(d.blue)
+            .fg(d.bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(doc) = app.doc() {
+        text.extend([
+            divider(d),
+            line_box(
+                clip(&doc.name(), if r.width >= 100 { 25 } else { 17 }),
+                d.text,
+            ),
+            divider(d),
+            line_box(
+                format!("Ln {} Col {}", doc.cursor.row + 1, doc.column() + 1),
+                d.secondary,
+            ),
+        ]);
+        if r.width >= 93 {
+            text.extend([
+                divider(d),
+                line_box(format!("Spaces: {TAB_SIZE}"), d.secondary),
+                divider(d),
+                line_box(doc.language().label(), d.secondary),
+            ]);
+        }
+        let save = if app.saving_current() {
+            if app.frame % 4 < 2 {
+                "Saving…"
+            } else {
+                "Saving"
+            }
+        } else if doc.dirty {
+            "Modified"
+        } else {
+            d.glyph("✓ Saved", "Saved")
+        };
+        text.extend([
+            divider(d),
+            line_box(save, if doc.dirty { d.warning } else { d.blue }),
+        ]);
+    } else {
+        text.extend([divider(d), line_box("Ctrl+P  Quick Open", d.secondary)]);
+    }
+    if let Some(hint) = app.leader_hint() {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" LEADER ", d.active()),
+                line_box(format!("  {hint}"), d.text),
+            ]))
+            .style(d.panel()),
+            r,
+        );
+        return;
+    }
+    if let Some((notice, error, _)) = &app.notice {
+        text.extend([
+            divider(d),
+            line_box(
+                clip(notice, if r.width >= 120 { 55 } else { 22 }),
+                if *error { d.error } else { d.secondary },
+            ),
+        ]);
+    } else if r.width >= 119 {
+        text.extend([
+            divider(d),
+            line_box("F1 Commands  F5 Run  F6 Stop", d.muted),
+        ]);
+    }
+    f.render_widget(Paragraph::new(Line::from(text)).style(d.panel()), r);
+}
+fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    let focused = app.focus == Focus::Ai;
+    let block = d.block(Borders::ALL, focused).title(Span::styled(
+        "  Quantum AI  ",
+        Style::default().fg(d.text).add_modifier(Modifier::BOLD),
+    ));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    app.hits.ai = r;
+    let [context, history, input, keys, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(if inner.height >= 14 { 6 } else { 4 }),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let context_style = Style::default().fg(d.secondary).bg(d.raised);
+    let mode = if app.ai.edit {
+        " Edit & Save "
+    } else {
+        " Ask "
+    };
+    let filename = app.doc().map(|doc| app.ws.path_label(&doc.path));
+    let context_label = filename.as_deref().unwrap_or("No file attached");
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(mode, d.active()),
+            line_box(
+                format!(
+                    "  {}",
+                    clip(
+                        context_label,
+                        context.width.saturating_sub(mode.len() as u16 + 3) as usize
+                    )
+                ),
+                d.secondary,
+            ),
+        ]))
+        .style(context_style),
+        context,
+    );
+    app.hits.ai_edit = Rect::new(context.x, context.y, mode.len() as u16, 1);
+
+    let mut lines = Vec::new();
+    let width = history.width.saturating_sub(4);
+    if app.ai.turns.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "  Start a conversation",
+            Style::default().fg(d.text).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::default());
+        for row in wrapped(
+            "Ask about your code, or use Edit & Save to update the active file.",
+            width,
+        ) {
+            lines.push(Line::from(line_box(format!("  {row}"), d.secondary)));
+        }
+    } else {
+        let target = usize::from(history.height).saturating_add(app.ai.scroll);
+        for turn in app.ai.turns.iter().rev() {
+            let mut turn_lines = vec![
+                Line::default(),
+                Line::from(vec![
+                    line_box("  You", d.blue),
+                    line_box(
+                        turn.file
+                            .as_ref()
+                            .map(|name| {
+                                format!("  {}  {name}", if turn.edit { "Edit" } else { "Ask" })
+                            })
+                            .unwrap_or_default(),
+                        d.secondary,
+                    ),
+                ]),
+            ];
+            for row in wrapped(&turn.question, width) {
+                turn_lines.push(Line::from(line_box(format!("  {row}"), d.text)));
+            }
+            turn_lines.push(Line::default());
+            turn_lines.push(Line::from(Span::styled(
+                "  Quantum AI",
+                Style::default().fg(d.text).add_modifier(Modifier::BOLD),
+            )));
+            append_chat_reply(&mut turn_lines, turn, width, d, app.frame);
+            lines.splice(0..0, turn_lines);
+            if lines.len() >= target {
+                break;
+            }
+        }
+    }
+    let last_page = lines.len().saturating_sub(history.height as usize);
+    app.ai.scroll = app.ai.scroll.min(last_page);
+    f.render_widget(
+        Paragraph::new(
+            lines
+                .into_iter()
+                .skip(last_page - app.ai.scroll)
+                .take(history.height as usize)
+                .collect::<Vec<_>>(),
+        )
+        .style(d.panel()),
+        history,
+    );
+
+    let composer = d
+        .block(Borders::ALL, focused)
+        .title(line_box(" Message ", d.secondary))
+        .style(Style::default().fg(d.text).bg(d.raised));
+    let draft = r_padding(composer.inner(input));
+    f.render_widget(composer, input);
+    app.hits.ai_draft = draft;
+    text_input(
+        f,
+        draft,
+        &mut app.ai.draft,
+        d,
+        focused && app.overlay.is_none(),
+        if app.ai.edit {
+            "Describe the change…"
+        } else {
+            "Ask Quantum AI…"
+        },
+    );
+    let hints = " Enter Send  Alt+E Mode  Ctrl+T Prompts";
+    f.render_widget(Paragraph::new(hints).style(context_style), keys);
+    let prompt_x = keys.x + 24;
+    app.hits.ai_prompt = Rect::new(
+        prompt_x,
+        keys.y,
+        keys.right().saturating_sub(prompt_x).min(14),
+        1,
+    );
+    let (detail, color) = if app.pending_ai_edit.is_some() {
+        (" Saving AI changes…".into(), d.blue)
+    } else if app.ai_busy() {
+        (" F6 Cancel response  ·  Esc Close".into(), d.blue)
+    } else if let Some((message, true, _)) = app.notice.as_ref().filter(|_| focused) {
+        (format!(" {message}"), d.error)
+    } else if let Some(edit) = &app.ai.saved_edit {
+        app.hits.ai_review = status;
+        (
+            format!(" Ctrl+R View saved changes  ({})", edit.edits.len()),
+            d.blue,
+        )
+    } else if let Some((message, _, _)) = app.notice.as_ref().filter(|_| focused) {
+        (format!(" {message}"), d.secondary)
+    } else if status.width >= 47 {
+        (
+            " Shift+Enter Newline  PgUp/Dn Scroll  Esc Close".into(),
+            d.secondary,
+        )
+    } else {
+        (" Shift+Enter Newline  Esc Close".into(), d.secondary)
+    };
+    f.render_widget(
+        Paragraph::new(line_box(detail, color)).style(d.panel()),
+        status,
+    );
+}
+
+fn append_chat_reply<'a>(
+    lines: &mut Vec<Line<'a>>,
+    turn: &Turn,
+    width: u16,
+    d: &Design,
+    frame: usize,
+) {
+    let mut code = false;
+    let mut edit_block = false;
+    let answer = if turn.saved && standalone_edit_json(&turn.answer).starts_with('{') {
+        ""
+    } else {
+        turn.answer.as_str()
+    };
+    for line in answer.lines() {
+        if let Some(tag) = line.trim_start().strip_prefix("```") {
+            if edit_block {
+                edit_block = false;
+            } else if code {
+                code = false;
+            } else if tag.trim() == "quantum-edit" {
+                edit_block = true;
+            } else {
+                code = true;
+                let language = if tag.trim().is_empty() {
+                    "code"
+                } else {
+                    tag.trim()
+                };
+                lines.push(Line::from(line_box(format!("  {language}"), d.secondary)));
+            }
+        } else if !edit_block {
+            for row in wrapped(line, width) {
+                let style = if code {
+                    Style::default().fg(d.text).bg(d.raised)
+                } else {
+                    d.panel()
+                };
+                let pad = usize::from(width).saturating_sub(UnicodeWidthStr::width(row.as_str()));
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(row, style),
+                    Span::styled(if code { " ".repeat(pad) } else { String::new() }, style),
+                ]));
+            }
+        }
+    }
+    if !turn.notice.is_empty() {
+        for row in wrapped(turn.notice.trim(), width) {
+            lines.push(Line::from(line_box(format!("  {row}"), d.error)));
+        }
+    }
+    let message = match turn.reply {
+        Reply::Complete if turn.saved => Some(("  Saved to disk.".into(), d.blue)),
+        Reply::Waiting => Some((
+            format!(
+                "  {}{}",
+                if turn.answer.is_empty() {
+                    "Thinking"
+                } else {
+                    "Responding"
+                },
+                ".".repeat(frame % 4)
+            ),
+            d.blue,
+        )),
+        Reply::Stopped => Some(("  Response canceled.".into(), d.secondary)),
+        Reply::Failed if turn.notice.is_empty() => Some(("  No reply received.".into(), d.error)),
+        _ => None,
+    };
+    if let Some((message, color)) = message {
+        lines.push(Line::from(line_box(message, color)));
+    }
+}
+
+fn text_input(
+    f: &mut Frame,
+    r: Rect,
+    field: &mut TextInput,
+    d: &Design,
+    show_cursor: bool,
+    placeholder: &str,
+) {
+    if r.is_empty() {
+        return;
+    }
+    let empty = field.text().is_empty();
+    let view = field.view(r.width, r.height);
+    let selected = Style::default().fg(d.text).bg(d.selection);
+    if empty {
+        f.render_widget(Paragraph::new(line_box(placeholder, d.secondary)), r);
+    } else {
+        let lines = view
+            .rows
+            .into_iter()
+            .map(|(start, row)| {
+                let mut column = 0;
+                let mut spans = Vec::new();
+                for (byte, glyph) in row.grapheme_indices(true) {
+                    let width = glyph_width(glyph, column);
+                    column += width;
+                    let style = if view
+                        .selection
+                        .as_ref()
+                        .is_some_and(|s| s.contains(&(start + byte)))
+                    {
+                        selected
+                    } else {
+                        Style::default()
+                    };
+                    if glyph == "\t" {
+                        spans.push(Span::styled(" ".repeat(width), style));
+                    } else {
+                        spans.push(Span::styled(glyph, style));
+                    }
+                }
+                if column < usize::from(r.width)
+                    && view
+                        .selection
+                        .as_ref()
+                        .is_some_and(|s| s.contains(&(start + row.len())))
+                {
+                    spans.push(Span::styled(" ", selected));
+                }
+                Line::from(spans)
+            })
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(lines), r);
+    }
+    if let Some((column, row)) = view.caret.filter(|_| show_cursor) {
+        f.set_cursor_position((r.x + column, r.y + row));
+    }
+}
+fn r_padding(r: Rect) -> Rect {
+    Rect::new(r.x + 1, r.y, r.width.saturating_sub(2), r.height)
+}
+
+fn ai_review(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
+    let p = app.overlay.as_mut().unwrap();
+    let Dialog::AiReview(proposal) = &p.dialog else {
+        return;
+    };
+    let width = (area.width - 6).min(110);
+    let height = (area.height - 4).min(32);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = d
+        .block(Borders::ALL, true)
+        .title(Span::styled("  Saved AI changes  ", d.active()));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let [title, body, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let title_text = format!(
+        "  {}  {} {}",
+        app.ws.path_label(&proposal.path),
+        d.glyph("·", "|"),
+        "Saved to disk"
+    );
+    f.render_widget(Paragraph::new(line_box(title_text, d.secondary)), title);
+    let mut lines = Vec::new();
+    for edit in &proposal.edits {
+        lines.push(Line::from(line_box(
+            format!("  @@ Line {} @@", edit.line),
+            d.blue,
+        )));
+        for (text, mark, color) in [(&edit.search, '-', d.error), (&edit.replace, '+', d.blue)] {
+            if text.is_empty() {
+                continue;
+            }
+            for row in wrapped(
+                text.strip_suffix('\n').unwrap_or(text),
+                body.width.saturating_sub(5),
+            ) {
+                lines.push(Line::from(vec![
+                    line_box(format!("  {mark} "), color),
+                    line_box(row, d.text),
+                ]));
+            }
+        }
+        lines.push(Line::default());
+    }
+    if lines.last().is_some_and(|line| line.spans.is_empty()) {
+        lines.pop();
+    }
+    p.selected = p
+        .selected
+        .min(lines.len().saturating_sub(body.height as usize));
+    f.render_widget(
+        Paragraph::new(
+            lines
+                .into_iter()
+                .skip(p.selected)
+                .take(body.height as usize)
+                .collect::<Vec<_>>(),
+        ),
+        body,
+    );
+    f.render_widget(
+        Paragraph::new(" PgUp/Dn Scroll  ·  Esc Close")
+            .style(Style::default().fg(d.secondary).bg(d.raised)),
+        footer,
+    );
+}
+fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
+    let p = app.overlay.as_ref().unwrap();
+    let choices = app.choices();
+    let (title, prompt, details, search) = match &p.dialog {
+        Dialog::Palette => ("Command Palette", "Type a command", String::new(), true),
+        Dialog::QuickOpen => ("Find Files", "Find a workspace file", String::new(), true),
+        Dialog::Buffers => ("Buffers", "Filter open buffers", String::new(), true),
+        Dialog::Search => (
+            "Workspace Search",
+            "Search file names and contents",
+            String::new(),
+            true,
+        ),
+        Dialog::Recent => (
+            "Recent Files",
+            "Filter recently opened files",
+            String::new(),
+            true,
+        ),
+        Dialog::History => (
+            "Local History",
+            "Filter runs and saved versions",
+            String::new(),
+            true,
+        ),
+        Dialog::AiPrompts => ("Quantum AI Prompts", "Find a prompt", String::new(), true),
+        Dialog::AiReview(_) => unreachable!("review uses its own renderer"),
+        Dialog::Settings => ("Settings", "", String::new(), false),
+        Dialog::FileActions(_) => ("File Actions", "", String::new(), false),
+        Dialog::New(_, dir) => (
+            if *dir { "New Folder" } else { "New File" },
+            "Enter a relative name",
+            String::new(),
+            true,
+        ),
+        Dialog::Rename(path) => ("Rename", "Enter a new name", filename(path), true),
+        Dialog::Message(text) => ("Details", "", text.clone(), false),
+        Dialog::Confirm(action) => (
+            "Confirm",
+            "",
+            match action {
+                Confirm::Quit => "Quit and discard unsaved changes?".into(),
+                Confirm::Close(index) => {
+                    let name = app
+                        .docs
+                        .get(*index)
+                        .map_or_else(|| "this tab".into(), |doc| doc.name());
+                    format!("Close {name} and discard unsaved changes?")
+                }
+                Confirm::Delete(path) => format!("Permanently delete {}?", app.ws.path_label(path)),
+                Confirm::Restore(path, _) => format!(
+                    "Load the previous version of {} into the editor?",
+                    app.ws.path_label(path)
+                ),
+            },
+            false,
+        ),
+    };
+    let height = (choices.len() as u16 + if search { 7 } else { 5 })
+        .clamp(7, 19)
+        .min(area.height - 3);
+    let width = 72.min(area.width - 6);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = d
+        .block(Borders::ALL, true)
+        .title(Span::styled(format!(" {title} "), d.active()))
+        .style(Style::default().fg(d.text).bg(d.raised));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let [query, body, footer] = Layout::vertical([
+        Constraint::Length(if search { 2 } else { 0 }),
+        Constraint::Min(2),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    if search {
+        let visible = clip(&p.query, query.width.saturating_sub(4) as usize);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                line_box(
+                    if matches!(
+                        p.dialog,
+                        Dialog::QuickOpen | Dialog::Buffers | Dialog::Search
+                    ) {
+                        d.glyph(" \u{f002} ", " > ")
+                    } else {
+                        " > "
+                    },
+                    d.blue,
+                ),
+                if visible.is_empty() {
+                    line_box(prompt, d.muted)
+                } else {
+                    line_box(visible.clone(), d.text)
+                },
+            ]))
+            .block(d.block(Borders::BOTTOM, false)),
+            query,
+        );
+        f.set_cursor_position((
+            query.x + 3 + UnicodeWidthStr::width(visible.as_str()) as u16,
+            query.y,
+        ));
+    }
+    let height = body.height as usize;
+    let start = p.selected.saturating_add(1).saturating_sub(height);
+    if choices.is_empty() {
+        let text = if details.is_empty()
+            && matches!(
+                p.dialog,
+                Dialog::Palette
+                    | Dialog::QuickOpen
+                    | Dialog::Buffers
+                    | Dialog::Search
+                    | Dialog::Recent
+                    | Dialog::History
+                    | Dialog::AiPrompts
+            ) {
+            if matches!(p.dialog, Dialog::Search) && p.query.is_empty() {
+                "Type to search"
+            } else if app.searching() {
+                "Searching…"
+            } else {
+                "No results"
+            }
+        } else {
+            details.as_str()
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(d.secondary).bg(d.raised)),
+            body,
+        );
+    }
+    for (i, c) in choices.iter().enumerate().skip(start).take(height) {
+        let r = Rect::new(body.x, body.y + (i - start) as u16, body.width, 1);
+        let right = clip(&c.right, (body.width / 3) as usize);
+        let avail = body
+            .width
+            .saturating_sub(UnicodeWidthStr::width(right.as_str()) as u16 + 4)
+            as usize;
+        let left = clip(&c.label, avail);
+        let pad = body.width as usize
+            - (UnicodeWidthStr::width(left.as_str()) + UnicodeWidthStr::width(right.as_str()) + 3)
+                .min(body.width as usize);
+        let line = Line::from(vec![
+            Span::raw(format!(
+                "{}{left}",
+                if i == p.selected {
+                    d.glyph("› ", "> ")
+                } else {
+                    "  "
+                }
+            )),
+            Span::raw(" ".repeat(pad)),
+            line_box(right, d.secondary),
+        ]);
+        f.render_widget(
+            Paragraph::new(line).style(if i == p.selected {
+                d.active()
+            } else {
+                Style::default().fg(d.text).bg(d.raised)
+            }),
+            r,
+        );
+    }
+    f.render_widget(
+        Paragraph::new(if matches!(p.dialog, Dialog::Confirm(_)) {
+            " Enter Confirm  ·  Esc Cancel"
+        } else {
+            " Ctrl+J/K Navigate  ·  Enter Select  ·  Esc Close"
+        })
+        .style(Style::default().fg(d.secondary).bg(d.panel)),
+        footer,
+    );
+}
+fn r_inset(r: Rect, left: u16) -> Rect {
+    Rect::new(r.x + left, r.y, r.width.saturating_sub(left), r.height)
+}
+fn clip(text: &str, width: usize) -> String {
+    let mut result = String::new();
+    let mut current = 0;
+    for glyph in text.graphemes(true) {
+        let symbol = if glyph.chars().any(char::is_control) {
+            "�"
+        } else {
+            glyph
+        };
+        let cells = UnicodeWidthStr::width(symbol);
+        if current + cells > width {
+            break;
+        }
+        result.push_str(symbol);
+        current += cells;
+    }
+    result
+}
+fn wrapped(text: &str, width: u16) -> Vec<String> {
+    let width = width.max(1) as usize;
+    let mut rows = vec![];
+    for line in text.split('\n') {
+        let mut s = String::new();
+        let mut col = 0;
+        for glyph in line.graphemes(true) {
+            let n = glyph_width(glyph, col);
+            if col + n > width && !s.is_empty() {
+                rows.push(std::mem::take(&mut s));
+                col = 0;
+            }
+            if glyph == "\t" {
+                let n = TAB_SIZE - col % TAB_SIZE;
+                s.push_str(&" ".repeat(n));
+                col += n;
+            } else {
+                s.push_str(glyph);
+                col += n;
+            }
+        }
+        rows.push(s);
+    }
+    rows
+}

@@ -1,0 +1,621 @@
+use crate::{
+    app::{App, Focus, Mode},
+    editor::{Document, Language},
+    jobs::{self, RunRequest, Update},
+    ui,
+    workspace::Workspace,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{backend::TestBackend, Terminal};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    app.key(KeyEvent::new(code, mods));
+}
+
+#[test]
+fn preserves_each_tab_and_undoes_unicode_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a.cpp");
+    let b = temp.path().join("b.py");
+    fs::write(&a, "α\noriginal\n").unwrap();
+    fs::write(&b, "print(1)\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&a);
+    let doc = app.doc_mut().unwrap();
+    doc.point(1, 3, false);
+    doc.insert("界");
+    app.open(&b);
+    app.doc_mut().unwrap().insert("# note\n");
+    key(&mut app, KeyCode::F(3), KeyModifiers::NONE);
+    assert_eq!(app.doc().unwrap().path, a);
+    assert_eq!(app.doc().unwrap().text(), "α\nori界ginal\n");
+    assert_eq!(app.doc().unwrap().column(), 5);
+    app.doc_mut().unwrap().undo(false);
+    assert!(!app.doc().unwrap().dirty);
+    let doc = app.doc_mut().unwrap();
+    doc.insert(" x");
+    fs::write(&a, "external\n").unwrap();
+    assert!(doc.save().is_err());
+    assert_eq!(fs::read_to_string(a).unwrap(), "external\n");
+}
+
+#[test]
+fn draws_responsive_layout_without_losing_editor_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("main.cpp");
+    fs::write(&a, "int main() {}\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&a);
+    app.doc_mut().unwrap().insert("// local\n");
+    for (cols, rows, label) in [
+        (132, 36, "EXPLORER"),
+        (100, 26, "EXPLORER"),
+        (70, 20, "main.cpp"),
+        (58, 17, "Resize"),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(screen.contains(label), "{cols} cols should show {label}");
+        assert!(app.doc().unwrap().dirty);
+    }
+    app.focus = Focus::Input;
+    app.paste("4\n9");
+    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(app.console.input.text(), "4\n29");
+}
+
+#[test]
+fn runs_cpp_with_input_and_reports_compiler_errors() {
+    if !std::process::Command::new("g++")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("main.cpp");
+    let request = |code: &str| RunRequest {
+        workspace: temp.path().into(),
+        path: source.clone(),
+        code: code.into(),
+        input: "21\n".into(),
+        language: Language::Cpp,
+    };
+    let valid = jobs::run(request(
+        "#include <iostream>\nint main(){int n;std::cin>>n;std::cout<<n*2<<'\\n';}",
+    ));
+    let mut output = String::new();
+    loop {
+        match valid.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Update::Output(false, s) => output.push_str(&s),
+            Update::Finished(o) => {
+                assert_eq!(o.code, Some(0));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(output.trim(), "42");
+    let bad = jobs::run(request("int main() { bogus }"));
+    let mut errors = String::new();
+    loop {
+        match bad.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Update::Output(true, s) => errors.push_str(&s),
+            Update::Finished(o) => {
+                assert_ne!(o.code, Some(0));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(errors.contains("error:"));
+}
+
+#[test]
+fn streams_and_stops_a_running_job() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let run = jobs::run(RunRequest {
+        workspace: temp.path().into(),
+        path: temp.path().join("wait.py"),
+        code: "import time\nprint('started')\ntime.sleep(20)\n".into(),
+        input: String::new(),
+        language: Language::Python,
+    });
+    loop {
+        match run.rx.recv_timeout(Duration::from_secs(4)).unwrap() {
+            Update::Output(false, s) if s.contains("started") => break,
+            Update::Finished(o) => panic!("ended early: {o:?}"),
+            _ => {}
+        }
+    }
+    let start = Instant::now();
+    run.stop();
+    loop {
+        if let Update::Finished(o) = run.rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            assert_eq!(o.message, "Stopped");
+            break;
+        }
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn modal_escape_and_disk_save_are_real() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sample.py");
+    fs::write(&source, "print(42)\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&source);
+    key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    assert!(app.overlay.is_some());
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.overlay.is_none());
+    key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    assert!(app.mode == Mode::Insert);
+    app.paste("# local\n");
+    key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.saving_current() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.saving_current());
+    assert_eq!(
+        Document::open(source).unwrap().text(),
+        "# local\nprint(42)\n"
+    );
+}
+
+#[test]
+fn javascript_snapshot_resolves_relative_imports() {
+    let Ok(version) = std::process::Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .output()
+    else {
+        return;
+    };
+    if version.stdout != b"function\n" {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.mjs");
+    fs::write(&main, "throw new Error('disk copy')\n").unwrap();
+    fs::write(dir.path().join("helper.mjs"), "export const count = 12;\n").unwrap();
+    let job = jobs::run(RunRequest {
+        workspace: dir.path().into(),
+        path: main,
+        code: "import {count} from './helper.mjs'; console.log(count + 1);".into(),
+        input: String::new(),
+        language: Language::JavaScript,
+    });
+    let mut out = String::new();
+    let mut err = String::new();
+    loop {
+        match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Update::Output(false, s) => out.push_str(&s),
+            Update::Output(true, s) => err.push_str(&s),
+            Update::Finished(o) => {
+                assert_eq!(o.code, Some(0), "{err}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(out.trim(), "13");
+}
+
+#[test]
+fn gutter_and_mouse_keep_the_same_cells_at_line_ten() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("bits.cpp");
+    fs::write(&file, "abc\n".repeat(150)).unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    app.ws.state.mouse = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let editor = app.hits.editor;
+    let column = editor.x + app.hits.gutter;
+    let buffer = terminal.backend().buffer();
+    for row in [editor.y, editor.y + 8, editor.y + 9] {
+        assert_eq!(buffer[(column, row)].symbol(), "a");
+        assert!(matches!(buffer[(column - 2, row)].symbol(), "│" | "|"));
+    }
+    app.mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: column + 1,
+        row: editor.y + 9,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.doc().unwrap().cursor.row, 9);
+    assert_eq!(app.doc().unwrap().column(), 1);
+}
+
+#[test]
+fn leader_shortcuts_open_configured_navigation_and_neovim() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(&file, "int main() {}\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    for letter in [' ', 'f', 'b'] {
+        key(&mut app, KeyCode::Char(letter), KeyModifiers::NONE);
+    }
+    assert!(matches!(
+        app.overlay.as_ref().unwrap().dialog,
+        crate::app::Dialog::Buffers
+    ));
+    assert_eq!(app.choices()[0].label, "main.cpp");
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    for letter in [' ', 'n'] {
+        key(&mut app, KeyCode::Char(letter), KeyModifiers::NONE);
+    }
+    assert_eq!(app.neovim.take().unwrap().0, file);
+    app.doc_mut().unwrap().insert("// unsaved\n");
+    for letter in [' ', 'n'] {
+        key(&mut app, KeyCode::Char(letter), KeyModifiers::NONE);
+    }
+    assert!(app.neovim.is_none());
+}
+
+#[test]
+fn navigation_labels_fit_and_dismissed_pickers_restore_explorer_highlight() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.ws.state.mouse = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let history = app.hits.rail[3];
+    let explorer = app.hits.rail[0];
+    assert_ne!(history.y, explorer.y);
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Recent Files"));
+    assert!(screen.contains("Quantum AI"));
+    let selection = terminal.backend().buffer()[(explorer.x, explorer.y)].bg;
+    app.mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: history.x + 1,
+        row: history.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(history.x, history.y)].bg,
+        selection
+    );
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(explorer.x, explorer.y)].bg,
+        selection
+    );
+    assert_ne!(
+        terminal.backend().buffer()[(history.x, history.y)].bg,
+        selection
+    );
+}
+
+#[test]
+fn ai_composer_remains_editable_across_layouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(&file, "int main() {}\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+    app.paste("Explain 界x");
+    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    key(&mut app, KeyCode::End, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+    key(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+    assert_eq!(app.ai.draft.text(), "Explain x\nj");
+    assert!(app.ai.turns.is_empty());
+
+    for (cols, rows) in [(60, 18), (100, 18), (120, 25), (160, 33)] {
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for label in ["Message", "main.cpp", "Enter Send", "Ctrl+T Prompts"] {
+            assert!(screen.contains(label), "{cols}x{rows} missing {label}");
+        }
+        assert!(app.hits.ai.width > 0);
+        assert_eq!(app.hits.editor.width > 0, cols >= 160);
+    }
+    key(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+    app.paste("Fix");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.ai.edit);
+    assert!(app.ai.draft.text().starts_with("Explain x\nj\nFix "));
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+    assert!(app.ai.draft.text().starts_with("Explain x\nj\nFix "));
+}
+
+#[test]
+fn ai_edits_save_and_refuse_stale_source() {
+    use crate::ai::Proposal;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    let original = "int a = 1;\nint b = 2;\n";
+    fs::write(&file, original).unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+    let answer = r#"Changes below.
+```quantum-edit
+{"edits":[{"search":"a = 1","replace":"a = 3"},{"search":"b = 2","replace":"b = 4"}]}
+```
+"#;
+    let proposal = Proposal::parse(file.clone(), original.into(), answer)
+        .unwrap()
+        .unwrap();
+
+    let unmarked = "```cpp\nint changed;\n```";
+    assert!(Proposal::parse(file.clone(), original.into(), unmarked)
+        .unwrap()
+        .is_none());
+    let lone_json = "```json\n{\"edits\":[{\"search\":\"a = 1\",\"replace\":\"a = 3\"}]}\n```";
+    assert!(Proposal::parse(file.clone(), original.into(), lone_json)
+        .unwrap()
+        .is_some());
+    let example = format!("An example structure follows.\n{lone_json}");
+    assert!(Proposal::parse(file.clone(), original.into(), &example)
+        .unwrap()
+        .is_none());
+    let incomplete = "```quantum-edit\n{}\n";
+    assert!(Proposal::parse(file.clone(), original.into(), incomplete).is_err());
+    assert!(Proposal::parse(file.clone(), original.repeat(2), answer).is_err());
+
+    let finish_save = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.ai_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!app.ai_busy());
+    };
+
+    app.pending_ai_edit = Some(proposal.clone());
+    finish_save(&mut app);
+    let saved = "int a = 3;\nint b = 4;\n";
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+    assert_eq!(app.doc().unwrap().text(), saved);
+    assert!(!app.doc().unwrap().dirty);
+    assert!(app.focus == Focus::Ai);
+    assert_eq!(app.ws.state.history[0].snapshot.as_deref(), Some(original));
+
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    let mut terminal = Terminal::new(TestBackend::new(80, 22)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Saved AI changes"));
+    assert!(screen.contains("- a = 1"));
+    assert!(screen.contains("+ b = 4"));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.overlay.is_none());
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert_eq!(app.doc().unwrap().text(), original);
+    assert!(app.doc().unwrap().dirty);
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+
+    app.pending_ai_edit = Some(proposal.clone());
+    app.doc_mut().unwrap().insert("// newer\n");
+    finish_save(&mut app);
+    assert!(app.doc().unwrap().text().starts_with("// newer"));
+    assert!(app.notice.as_ref().unwrap().1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+
+    key(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    fs::write(&file, "// external change\n").unwrap();
+    app.pending_ai_edit = Some(proposal);
+    finish_save(&mut app);
+    assert_eq!(app.doc().unwrap().text(), original);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "// external change\n");
+    assert!(app.notice.as_ref().unwrap().0.contains("changed on disk"));
+}
+
+#[test]
+fn editor_tabs_share_a_baseline_and_keep_the_current_buffer_visible() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.ws.state.ascii = true;
+    app.ws.state.mouse = true;
+    for name in [
+        "bits.cpp",
+        "numIsland.cpp",
+        "a_very_long_workspace_filename_with_界_at_the_end.py",
+        "parser.cpp",
+        "tests.rs",
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, "input\n").unwrap();
+        app.open(&path);
+    }
+    let mut compact = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    compact.draw(|f| ui::render(f, &mut app)).unwrap();
+    let header: String = (0..60)
+        .map(|col| compact.backend().buffer()[(col, 0)].symbol())
+        .collect();
+    assert!(header.contains("Ready"));
+    assert!(app.hits.tab_overflow.width > 0);
+    assert!(app.hits.tabs.iter().any(|(i, _)| *i == app.current));
+    let overflow = app.hits.tab_overflow;
+    let mouse = |app: &mut App, column, row| {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    mouse(&mut app, overflow.x + 1, overflow.y);
+    assert_eq!(app.choices().len(), 5);
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut app, KeyCode::F(3), KeyModifiers::SHIFT);
+    compact.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert!(app.hits.tabs.iter().any(|(i, _)| *i == app.current));
+
+    let mut full = Terminal::new(TestBackend::new(166, 28)).unwrap();
+    full.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert!(app.hits.tab_overflow.is_empty());
+    assert_eq!(app.hits.tabs.len(), 5);
+    let buffer = full.backend().buffer();
+    assert_eq!(buffer[(2, 0)].symbol(), "Q");
+    let row = app.hits.tabs[0].1.y;
+    assert_eq!(app.hits.editor.y, row + 2);
+    for &(i, tab) in &app.hits.tabs {
+        assert_eq!(tab.y, row);
+        assert_eq!(tab.height, 1);
+        assert_eq!(buffer[(tab.right() - 2, row)].symbol(), "x");
+        assert_eq!(
+            buffer[(tab.x, row + 1)].symbol(),
+            if i == app.current { "=" } else { "-" }
+        );
+    }
+    let long_tab = app.hits.tabs[2].1;
+    let long_label: String = (long_tab.x..long_tab.right())
+        .map(|col| buffer[(col, row)].symbol())
+        .collect();
+    assert!(long_label.contains("~.py"), "{long_label:?}");
+
+    let first = app.hits.tabs[0].1;
+    app.docs[0].insert("// unsaved\n");
+    full.draw(|f| ui::render(f, &mut app)).unwrap();
+    let dirty_marker =
+        (first.x..first.right()).any(|col| full.backend().buffer()[(col, row)].symbol() == "*");
+    assert!(dirty_marker);
+    mouse(&mut app, first.right() - 2, first.y);
+    assert!(matches!(
+        app.overlay.as_ref().unwrap().dialog,
+        crate::app::Dialog::Confirm(crate::app::Confirm::Close(0))
+    ));
+    assert_eq!(app.doc().unwrap().name(), "parser.cpp");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.docs.len(), 4);
+    assert_eq!(app.doc().unwrap().name(), "parser.cpp");
+}
+
+#[test]
+fn multiline_inputs_use_mouse_and_keyboard_to_edit_the_same_text() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    assert!(app.ws.state.mouse);
+    key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+    app.paste("abcd\nx\nwxyz");
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let draft = app.hits.ai_draft;
+    assert!(draft.height >= 3);
+    let mouse = |app: &mut App, kind: MouseEventKind, col, row| {
+        app.mouse(MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    mouse(&mut app, down, draft.x + 3, draft.y);
+    mouse(&mut app, up, draft.x + 3, draft.y);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    assert_eq!(app.ai.draft.text(), "abcd\nx\nwxy!z");
+
+    mouse(&mut app, down, draft.x + 1, draft.y);
+    mouse(&mut app, drag, draft.x + 1, draft.y + 1);
+    mouse(&mut app, up, draft.x + 1, draft.y + 1);
+    assert_eq!(app.ai.draft.selected(), Some("bcd\nx"));
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_ne!(
+        buffer[(draft.x, draft.y)].bg,
+        buffer[(draft.x + 1, draft.y)].bg
+    );
+    app.paste("界");
+    assert_eq!(app.ai.draft.text(), "a界\nwxy!z");
+
+    key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert_eq!(app.ai.draft.selected(), Some("a界\nwxy!z"));
+    key(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+    assert_eq!(app.ai.draft.text(), "A");
+    assert!(app.ai.turns.is_empty());
+
+    let stdin = app.hits.input;
+    mouse(&mut app, down, stdin.x, stdin.y);
+    mouse(&mut app, up, stdin.x, stdin.y);
+    assert!(app.focus == Focus::Input);
+    app.paste("123\nxyz");
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let stdin = app.hits.input;
+    mouse(&mut app, down, stdin.x + 1, stdin.y + 1);
+    mouse(&mut app, up, stdin.x + 1, stdin.y + 1);
+    key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    assert_eq!(app.console.input.selected(), Some("2"));
+    app.paste("4\n5");
+    assert_eq!(app.console.input.text(), "14\n53\nxyz");
+    key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert_eq!(app.console.input.cut().as_deref(), Some("14\n53\nxyz"));
+    assert!(app.console.input.text().is_empty());
+}
+
+#[test]
+fn soft_wrapping_and_scrolled_input_keep_mouse_positions_in_sync() {
+    use crate::text_input::TextInput;
+    let mut input = TextInput::default();
+    input.insert("abcdefgh\n界xyz\nlast");
+    let view = input.view(4, 2);
+    assert_eq!(view.rows, vec![(16, "last"), (20, "")]);
+    input.scroll(-2);
+    let view = input.view(4, 2);
+    assert_eq!(view.rows[0].1, "界xy");
+    input.point(4, 0, 1, false);
+    input.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 4);
+    input.insert("!");
+    assert_eq!(input.text(), "abcd!efgh\n界xyz\nlast");
+}

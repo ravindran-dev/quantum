@@ -1,0 +1,48 @@
+# QuantumIDE TUI
+
+The native Linux terminal client works on a local directory. It stores recent files and run and save history in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Each save records the previous version. Use Local History to load that version in an editor buffer, then review and save it.
+
+```sh
+./tui/install-dmon.sh
+quantumide ~/workspace
+quantumide ~/workspace/main.cpp
+```
+
+The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers. It opens Kitty in the Quantum repository. `quantumide --ascii ~/workspace` enables ASCII glyphs. Theme colors use true color when the terminal advertises it, then 256 colors or basic ANSI colors.
+
+| Keys | Action |
+| --- | --- |
+| F1 or Ctrl+Shift+P | Command palette |
+| Ctrl+P / Ctrl+F | Quick Open / workspace search |
+| Tab / Shift+Tab | Move focus between panels |
+| Alt+1…6 | Open a navigation item |
+| i / v / Escape | Insert / Visual / Normal mode |
+| h j k l or arrows | Move cursor |
+| Ctrl+S / Ctrl+W | Save / close current tab |
+| F3 / Shift+F3 | Next / previous tab |
+| F2 / F9 | File actions / refresh workspace tree |
+| F4 / F7 | Toggle console / switch between output and diagnostics |
+| F5 / F6 | Run again using current STDIN / stop |
+| F8 | Open or focus Quantum AI, or close it when focused |
+| Enter / Shift+Enter | Send a chat message / insert a newline (Alt+Enter also works) |
+| Arrows / Shift+Arrows | Move the caret / select text in the chat prompt or STDIN |
+| Ctrl+A / Ctrl+X | Select all / cut the selection in the chat prompt or STDIN |
+| Alt+E / Ctrl+T | Switch Ask and Edit & Save modes / choose a prompt template |
+| Ctrl+R | View the latest saved AI diff |
+| PgUp / PgDn | Scroll the chat or edit review |
+| Ctrl+C / Ctrl+V | Copy selection, line or focused output / paste |
+| Ctrl+Y | Redo in the editor, copy console text or the latest AI reply |
+| Space f f / f g / f b | Find files / live grep / open buffers |
+| Space e / w / c r | Toggle tree / save / compile and run |
+| Space n | Edit the saved file in Neovim, using your normal config |
+| Ctrl+H/J/K/L | Navigate between panels in Normal mode |
+| Ctrl+J/K in a picker | Move selection |
+| Ctrl+Q | Quit |
+
+The built-in editor uses absolute line numbers, a reserved gutter, cursor-line highlighting and scroll margins based on the local Neovim setup. **Space n** hands the current file and cursor position to `nvim` in the same terminal. Save the QuantumIDE buffer first. When Neovim exits, QuantumIDE reloads any saved change and keeps the previous version in Local History.
+
+The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
+
+Quantum AI attaches the active editor buffer when you send a message and includes recent chat turns about that file. Ask mode answers questions. Edit & Save writes valid changes directly to the active file and updates its editor buffer. Press **Ctrl+R** to view the latest saved diff. Use **u**, then **Ctrl+S**, to undo and save the reversal, or open the previous version in Local History. QuantumIDE checks the buffer and the on-disk file before saving.
+
+Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL` in the Quantum repository’s root `.env` to use Gemini streaming from Dmon. Environment variables take precedence. Setting `QUANTUM_BACKEND_URL` selects the existing Quantum `/api/ai/chat` endpoint, which returns each reply in one response. `QUANTUM_ID_TOKEN` optionally forwards an existing Firebase token. The conversation stays in memory for the current session. Workspace files and local history stay on this machine.
