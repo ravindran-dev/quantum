@@ -1,8 +1,13 @@
-use crate::editor::{atomic_write, filename};
+use crate::{
+    boilerplate,
+    editor::{atomic_write, filename},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -134,6 +139,25 @@ impl Workspace {
         let target = parent.join(relative);
         let target_parent = self.valid_path(target.parent().unwrap())?;
         Ok(target_parent.join(target.file_name().unwrap()))
+    }
+    pub fn create_file(&self, path: &Path) -> io::Result<()> {
+        let Some(source) = boilerplate::for_file(path) else {
+            return fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(drop);
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing parent directory"))?;
+        let mut file = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(parent)?;
+        file.write_all(source.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path)?;
+        Ok(())
     }
     pub fn remember(&mut self, path: PathBuf) {
         self.state.recent.retain(|p| *p != path);

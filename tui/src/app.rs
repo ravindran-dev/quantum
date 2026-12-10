@@ -1678,10 +1678,7 @@ impl App {
                     if dir {
                         fs::create_dir(&p)?;
                     } else {
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&p)?;
+                        self.ws.create_file(&p)?;
                     }
                     Ok(p)
                 });

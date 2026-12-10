@@ -20,6 +20,7 @@ The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers.
 | h j k l or arrows | Move cursor |
 | Ctrl+S / Ctrl+W | Save / close current tab |
 | F3 / Shift+F3 | Next / previous tab |
+| Ctrl+N | Create a file in the current folder |
 | F2 / F9 | File actions / refresh workspace tree |
 | F4 / F7 | Toggle console / switch between output and diagnostics |
 | F5 / F6 | Run again using current STDIN / stop |
@@ -40,6 +41,8 @@ The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers.
 | Ctrl+Q | Quit |
 
 The built-in editor uses absolute line numbers, a reserved gutter, cursor-line highlighting and scroll margins based on the local Neovim setup. **Space n** hands the current file and cursor position to `nvim` in the same terminal. Save the QuantumIDE buffer first. When Neovim exits, QuantumIDE reloads any saved change and keeps the previous version in Local History.
+
+New C++, Java, and Python source files start with a runnable “Hello, world!” program. Use a valid Java class name for the filename, for example `Greeter.java`. Headers and other file types start empty.
 
 The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
 

@@ -884,3 +884,57 @@ fn javascript_snapshot_preserves_the_commonjs_entry_point() {
         assert_eq!(output.trim(), "42", "{name}");
     }
 }
+
+#[test]
+fn new_source_files_open_with_runnable_boilerplate() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = App::new(Workspace::new(temp.path().to_owned()).unwrap());
+    let examples = [
+        ("main.cpp", "#include <iostream>", "g++", "--version"),
+        ("Greeter.java", "public class Greeter", "javac", "-version"),
+        ("main.py", "def main():", "python3", "--version"),
+    ];
+    for (filename, expected, tool, version_flag) in examples {
+        key(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        app.paste(filename);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let doc = app.doc().unwrap();
+        assert_eq!(doc.name(), filename);
+        assert!(!doc.dirty);
+        assert!(doc.text().starts_with(expected));
+        assert_eq!(fs::read_to_string(&doc.path).unwrap(), doc.text());
+        if std::process::Command::new(tool)
+            .arg(version_flag)
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            let run = jobs::run(RunRequest {
+                workspace: temp.path().to_owned(),
+                path: doc.path.clone(),
+                code: doc.text(),
+                input: String::new(),
+                language: doc.language(),
+            });
+            let (output, _) = completed_run(run);
+            assert_eq!(output.trim(), "Hello, world!", "{filename}");
+        }
+    }
+
+    let original = temp.path().join("main.cpp");
+    let source = fs::read_to_string(&original).unwrap();
+    key(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+    app.paste("main.cpp");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(fs::read_to_string(original).unwrap(), source);
+    assert!(app.notice.as_ref().unwrap().1);
+
+    // The file actions menu uses the same creation path. Headers stay empty.
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.paste("helper.hpp");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.doc().unwrap().name(), "helper.hpp");
+    assert!(app.doc().unwrap().text().is_empty());
+    assert!(crate::boilerplate::for_file(std::path::Path::new("class.java")).is_none());
+}
