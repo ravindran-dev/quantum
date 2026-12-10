@@ -1,4 +1,4 @@
-use crate::editor::{byte_at_col, glyph_width};
+use crate::editor::{byte_at_col, glyph_width, next_grapheme_boundary};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -75,11 +75,7 @@ impl TextInput {
         let cursor = range.start + text.len();
         self.text.replace_range(range, text);
         // Inserting or removing text can join graphemes at the edit boundary.
-        let cursor = self
-            .text
-            .grapheme_indices(true)
-            .find(|&(byte, _)| byte >= cursor)
-            .map_or(self.text.len(), |(byte, _)| byte);
+        let cursor = next_grapheme_boundary(&self.text, cursor);
         self.move_to(cursor, false);
     }
 

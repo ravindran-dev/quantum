@@ -619,3 +619,268 @@ fn soft_wrapping_and_scrolled_input_keep_mouse_positions_in_sync() {
     input.insert("!");
     assert_eq!(input.text(), "abcd!efgh\n界xyz\nlast");
 }
+
+#[test]
+fn editor_keeps_columns_and_does_not_move_the_caret_when_scrolling() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(
+        &file,
+        "abcdef\nx\nabcdef\n".to_owned() + &"more\n".repeat(80),
+    )
+    .unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    app.doc_mut().unwrap().point(0, 4, false);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.doc().unwrap().column(), 4);
+    key(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(!app.doc().unwrap().dirty);
+    key(&mut app, KeyCode::End, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    assert_eq!(app.doc().unwrap().lines[2], "abcdef!");
+    let cursor = app.doc().unwrap().cursor;
+    let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    for _ in 0..8 {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: app.hits.editor.x,
+            row: app.hits.editor.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert_eq!(app.doc().unwrap().cursor, cursor);
+    assert!(app.doc().unwrap().top > cursor.row);
+    key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert_eq!(app.doc().unwrap().lines[2], "abcdef!?");
+    assert!(app.doc().unwrap().top <= cursor.row);
+}
+
+#[test]
+fn undo_restores_the_caret_before_a_unicode_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    fs::write(&path, "x界y\n👩💻").unwrap();
+    let mut doc = Document::open(path).unwrap();
+    doc.point(0, 3, false);
+    let at = doc.cursor;
+    doc.erase(true);
+    assert_eq!(doc.lines[0], "xy");
+    doc.undo(false);
+    assert_eq!(doc.cursor, at);
+    doc.point(1, 2, false);
+    doc.insert("\u{200d}");
+    assert_eq!(doc.lines[1], "👩‍💻");
+    assert_eq!(doc.cursor.byte, doc.lines[1].len());
+    doc.erase(true);
+    assert_eq!(doc.lines[1], "");
+}
+
+#[test]
+fn search_waits_for_results_and_opens_the_first_matching_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.txt");
+    fs::write(&path, "Needle\nLater\n").unwrap();
+    let mut app = App::new(Workspace::new(dir.path().into()).unwrap());
+    app.open(&path);
+    app.doc_mut().unwrap().point(1, 0, false);
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    app.paste("Needle");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.overlay.is_some());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.searching() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.choices()[0].right, "Line 1");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.doc().unwrap().cursor.row, 0);
+}
+
+#[test]
+fn renaming_a_folder_preserves_open_files_and_deleting_another_tab_preserves_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("old")).unwrap();
+    let paths = [
+        root.join("a.txt"),
+        root.join("old/b.txt"),
+        root.join("c.txt"),
+    ];
+    for path in &paths {
+        fs::write(path, "buffer\n").unwrap();
+    }
+    let mut app = App::new(Workspace::new(root.to_owned()).unwrap());
+    for path in &paths {
+        app.open(path);
+    }
+    app.open(&paths[1]);
+    app.ws.record(
+        paths[1].clone(),
+        "Save",
+        "Earlier".into(),
+        Some("old".into()),
+    );
+    app.focus = Focus::Tree;
+    app.tree_index = app
+        .ws
+        .entries
+        .iter()
+        .position(|entry| entry.path == root.join("old"))
+        .unwrap();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.paste("new");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let new_path = root.join("new/b.txt");
+    assert_eq!(app.doc().unwrap().path, new_path);
+    assert_eq!(app.ws.state.history[0].path, new_path);
+    assert!(app.ws.state.recent.contains(&new_path));
+    assert!(app.ws.expanded.contains(&root.join("new")));
+    app.tree_index = app
+        .ws
+        .entries
+        .iter()
+        .position(|entry| entry.path == paths[0])
+        .unwrap();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    for _ in 0..4 {
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!paths[0].exists());
+    assert_eq!(app.docs.len(), 2);
+    assert_eq!(app.doc().unwrap().path, new_path);
+}
+
+#[test]
+fn python_snapshot_is_a_real_main_module_and_uses_the_buffer_text() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("scripts");
+    fs::create_dir(&parent).unwrap();
+    let file = parent.join("runner.py");
+    fs::write(&file, "raise RuntimeError('old disk contents')\n").unwrap();
+    fs::write(parent.join("neighbor.py"), "value = 42\n").unwrap();
+    let job = jobs::run(RunRequest {
+        workspace: dir.path().into(),
+        path: file,
+        code: "import pickle, __main__\nimport neighbor\nclass Point: pass\nassert __main__.Point is Point\nassert isinstance(pickle.loads(pickle.dumps(Point())), Point)\nprint(neighbor.value)\n".into(),
+        input: String::new(),
+        language: Language::Python,
+    });
+    let (output, _) = completed_run(job);
+    assert_eq!(output.trim(), "42");
+}
+
+#[test]
+fn java_resolves_sibling_classes_from_a_nested_source_root() {
+    if std::process::Command::new("javac")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("src/main/java/example/nested");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("Helper.java"),
+        "package example.nested; class Helper { static int value = 42; }",
+    )
+    .unwrap();
+    let job = jobs::run(RunRequest {
+        workspace: dir.path().into(),
+        path: package.join("Main.java"),
+        code: "/* package ignored; */\npackage\n example /* separator */ . nested;\npublic class Main { public static void main(String[] args) { System.out.println(Helper.value); } }".into(),
+        input: String::new(),
+        language: Language::Java,
+    });
+    let (output, _) = completed_run(job);
+    assert_eq!(output.trim(), "42");
+}
+
+fn completed_run(job: jobs::Job) -> (String, String) {
+    let mut output = String::new();
+    let mut errors = String::new();
+    loop {
+        match job.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Update::Output(false, chunk) => output.push_str(&chunk),
+            Update::Output(true, chunk) => errors.push_str(&chunk),
+            Update::Finished(outcome) => {
+                assert_eq!(outcome.code, Some(0), "{errors}");
+                return (output, errors);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn runner_finishes_when_a_background_process_keeps_the_pipes_open() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let job = jobs::run(RunRequest {
+        workspace: dir.path().into(),
+        path: dir.path().join("process.py"),
+        code: "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], start_new_session=True)\nprint('done')\n".into(),
+        input: "large input ".repeat(10_000),
+        language: Language::Python,
+    });
+    let started = Instant::now();
+    let (output, _) = completed_run(job);
+    assert_eq!(output.trim(), "done");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn javascript_snapshot_preserves_the_commonjs_entry_point() {
+    let Ok(version) = std::process::Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .output()
+    else {
+        return;
+    };
+    if version.stdout != b"function\n" {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("helper.cjs"), "module.exports = 42;").unwrap();
+    for name in ["main.cjs", "plain.js"] {
+        let file = dir.path().join(name);
+        fs::write(&file, "throw new Error('old disk contents')").unwrap();
+        let job = jobs::run(RunRequest {
+            workspace: dir.path().into(),
+            path: file,
+            code: "if (require.main === module) console.log(require('./helper.cjs'));".into(),
+            input: String::new(),
+            language: Language::JavaScript,
+        });
+        let (output, _) = completed_run(job);
+        assert_eq!(output.trim(), "42", "{name}");
+    }
+}

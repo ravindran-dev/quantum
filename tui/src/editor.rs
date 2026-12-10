@@ -28,12 +28,18 @@ pub struct SaveSnapshot {
 }
 impl SaveSnapshot {
     pub fn write(self) -> io::Result<Self> {
-        if fs::read_to_string(&self.path)? != self.previous {
-            return Err(io::Error::other(
-                "File changed on disk. Close and reopen it before saving.",
-            ));
-        }
-        atomic_write(&self.path, self.output.as_bytes())?;
+        let check_unchanged = || {
+            if self.path.canonicalize()? != self.path
+                || fs::read_to_string(&self.path)? != self.previous
+            {
+                return Err(io::Error::other(
+                    "File changed on disk. Close and reopen it before saving.",
+                ));
+            }
+            Ok(())
+        };
+        check_unchanged()?;
+        write_atomically(&self.path, self.output.as_bytes(), check_unchanged)?;
         Ok(self)
     }
 }
@@ -47,6 +53,8 @@ pub struct Document {
     pub top: usize,
     pub left: usize,
     pub dirty: bool,
+    goal_column: Option<usize>,
+    manual_scroll: bool,
     saved: String,
     crlf: bool,
     original: String,
@@ -73,6 +81,8 @@ impl Document {
             top: 0,
             left: 0,
             dirty: false,
+            goal_column: None,
+            manual_scroll: false,
             saved,
             crlf,
             original,
@@ -177,6 +187,7 @@ impl Document {
             self.lines = state.text.split('\n').map(str::to_owned).collect();
             self.cursor = state.cursor;
             self.anchor = None;
+            self.follow_cursor();
             self.dirty = state.text != self.saved;
         }
     }
@@ -197,6 +208,7 @@ impl Document {
         self.lines = value.split('\n').map(str::to_owned).collect();
         self.cursor = Position::default();
         self.anchor = None;
+        self.follow_cursor();
         self.top = 0;
         self.left = 0;
         self.update_dirty();
@@ -211,27 +223,38 @@ impl Document {
         replacement.extend(insert[1..].iter().map(|line| (*line).to_owned()));
         let row = start.row + replacement.len() - 1;
         let last = replacement.last_mut().unwrap();
+        let byte = last.len();
+        last.push_str(after);
         let cursor = Position {
             row,
-            byte: last.len(),
+            byte: next_grapheme_boundary(last, byte),
         };
-        replacement.last_mut().unwrap().push_str(after);
         self.lines.splice(start.row..=end.row, replacement);
         self.cursor = cursor;
         self.anchor = None;
+        self.follow_cursor();
     }
     pub fn erase(&mut self, backward: bool) {
         if self.selection().is_some() {
             self.insert("");
             return;
         }
-        let old = self.cursor;
-        self.horizontal(if backward { -1 } else { 1 }, true);
-        if self.cursor != old {
+        let end = self.adjacent(backward);
+        if end != self.cursor {
+            self.anchor = Some(end);
             self.insert("");
-        } else {
-            self.anchor = None;
         }
+    }
+    fn follow_cursor(&mut self) {
+        self.goal_column = None;
+        self.manual_scroll = false;
+    }
+    pub fn scroll(&mut self, delta: isize, height: usize) {
+        self.top = self
+            .top
+            .saturating_add_signed(delta)
+            .min(self.lines.len().saturating_sub(height));
+        self.manual_scroll = true;
     }
     fn select_motion(&mut self, selecting: bool) {
         if selecting {
@@ -240,30 +263,37 @@ impl Document {
             self.anchor = None;
         }
     }
-    pub fn horizontal(&mut self, delta: isize, selecting: bool) {
-        self.select_motion(selecting);
-        let p = &mut self.cursor;
-        let line = &self.lines[p.row];
-        if delta < 0 {
-            if p.byte > 0 {
-                p.byte = line[..p.byte]
+    fn adjacent(&self, backward: bool) -> Position {
+        let mut position = self.cursor;
+        let line = &self.lines[position.row];
+        if backward {
+            if position.byte > 0 {
+                position.byte = line[..position.byte]
                     .grapheme_indices(true)
                     .next_back()
                     .map_or(0, |(i, _)| i);
-            } else if p.row > 0 {
-                p.row -= 1;
-                p.byte = self.lines[p.row].len();
+            } else if position.row > 0 {
+                position.row -= 1;
+                position.byte = self.lines[position.row].len();
             }
-        } else if p.byte < line.len() {
-            p.byte += line[p.byte..].graphemes(true).next().unwrap().len();
-        } else if p.row + 1 < self.lines.len() {
-            p.row += 1;
-            p.byte = 0;
+        } else if position.byte < line.len() {
+            position.byte += line[position.byte..].graphemes(true).next().unwrap().len();
+        } else if position.row + 1 < self.lines.len() {
+            position.row += 1;
+            position.byte = 0;
         }
+        position
+    }
+    pub fn horizontal(&mut self, delta: isize, selecting: bool) {
+        self.select_motion(selecting);
+        self.follow_cursor();
+        self.cursor = self.adjacent(delta < 0);
     }
     pub fn vertical(&mut self, delta: isize, selecting: bool) {
         self.select_motion(selecting);
-        let col = self.column();
+        let col = self.goal_column.unwrap_or_else(|| self.column());
+        self.goal_column = Some(col);
+        self.manual_scroll = false;
         self.cursor.row = self
             .cursor
             .row
@@ -273,6 +303,7 @@ impl Document {
     }
     pub fn edge(&mut self, end: bool, selecting: bool) {
         self.select_motion(selecting);
+        self.follow_cursor();
         self.cursor.byte = if end {
             self.lines[self.cursor.row].len()
         } else {
@@ -281,6 +312,7 @@ impl Document {
     }
     pub fn point(&mut self, row: usize, col: usize, selecting: bool) {
         self.select_motion(selecting);
+        self.follow_cursor();
         let row = row.min(self.lines.len() - 1);
         self.cursor = Position {
             row,
@@ -301,13 +333,31 @@ impl Document {
             .saturating_sub(height)
             .min(max_top);
         let upper = self.cursor.row.saturating_sub(vertical_margin).min(max_top);
-        self.top = self.top.clamp(lower, upper.max(lower));
+        self.top = if self.manual_scroll {
+            self.top.min(max_top)
+        } else {
+            self.top.clamp(lower, upper.max(lower))
+        };
         let max_left = (cells(&self.lines[self.cursor.row]) + 1).saturating_sub(width);
         let lower = (col + horizontal_margin + 1)
             .saturating_sub(width)
             .min(max_left);
         let upper = col.saturating_sub(horizontal_margin).min(max_left);
         self.left = self.left.clamp(lower, upper.max(lower));
+    }
+}
+
+pub fn next_grapheme_boundary(text: &str, byte: usize) -> usize {
+    use unicode_segmentation::GraphemeCursor;
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    if cursor.is_boundary(text, 0).unwrap_or(false) {
+        byte
+    } else {
+        cursor
+            .next_boundary(text, 0)
+            .ok()
+            .flatten()
+            .unwrap_or(text.len())
     }
 }
 
@@ -343,6 +393,14 @@ pub fn filename(path: &Path) -> String {
         .collect()
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically(path, bytes, || Ok(()))
+}
+
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Write;
     let mut temp = tempfile::NamedTempFile::new_in(
         path.parent()
@@ -353,6 +411,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    before_replace()?;
     temp.persist(path)?;
     Ok(())
 }

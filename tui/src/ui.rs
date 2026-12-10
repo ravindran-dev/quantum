@@ -130,12 +130,14 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
     } else {
         spinner[app.frame % spinner.len()]
     };
-    let (glyph, phase) = match app.phase() {
-        Phase::Ready => (d.glyph("●", "*"), "Ready"),
-        Phase::Compiling => (spin, "Compiling"),
-        Phase::Running => (spin, "Running"),
-        Phase::Analyzing => (spin, "Analyzing"),
-        Phase::Completed => (d.glyph("✓", "+"), "Completed"),
+    let (glyph, phase, color) = match app.phase() {
+        Phase::Ready => (d.glyph("●", "*"), "Ready", d.blue),
+        Phase::Compiling => (spin, "Compiling", d.blue),
+        Phase::Running => (spin, "Running", d.blue),
+        Phase::Analyzing => (spin, "Analyzing", d.blue),
+        Phase::Completed => (d.glyph("✓", "+"), "Completed", d.blue),
+        Phase::Failed => ("!", "Failed", d.error),
+        Phase::Stopped => (d.glyph("■", "-"), "Stopped", d.warning),
     };
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let path = home
@@ -181,7 +183,7 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
         divider(d),
         line_box(language, d.secondary),
         divider(d),
-        line_box(format!("{glyph} "), d.blue),
+        line_box(format!("{glyph} "), color),
         line_box(phase, d.text),
     ]);
     f.render_widget(
@@ -546,10 +548,11 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     let height = code.height as usize;
     doc.ensure_visible(width, height);
     let selection = doc.selection();
-    if insert_cursor && width > 0 && height > 0 {
-        let x = (doc.column() - doc.left).min(width - 1) as u16;
-        let y = (doc.cursor.row - doc.top).min(height - 1) as u16;
-        f.set_cursor_position((code.x + gutter + x, code.y + y));
+    if insert_cursor && width > 0 {
+        if let Some(y) = doc.cursor.row.checked_sub(doc.top).filter(|y| *y < height) {
+            let x = doc.column().saturating_sub(doc.left).min(width - 1) as u16;
+            f.set_cursor_position((code.x + gutter + x, code.y + y as u16));
+        }
     }
     for (index, line) in doc.lines.iter().enumerate().skip(doc.top).take(height) {
         let is_line = index == doc.cursor.row;

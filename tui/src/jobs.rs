@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::process::CommandExt,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -22,6 +25,8 @@ pub enum Phase {
     Running,
     Analyzing,
     Completed,
+    Failed,
+    Stopped,
 }
 #[derive(Clone, Debug)]
 pub enum Update {
@@ -130,12 +135,24 @@ pub fn run(request: RunRequest) -> Job {
                 exec = Command::new(&binary);
             }
             Language::Java => {
+                let namespace = java_package(&request.code);
+                let parent = request.path.parent().unwrap_or(cwd);
+                let package_path: PathBuf =
+                    namespace.iter().flat_map(|name| name.split('.')).collect();
+                let root = if parent.ends_with(&package_path) {
+                    parent
+                        .ancestors()
+                        .nth(package_path.components().count())
+                        .unwrap_or(cwd)
+                } else {
+                    cwd
+                };
                 let mut compile = Command::new("javac");
                 compile
                     .arg("-d")
                     .arg(tmp.path())
                     .arg("-sourcepath")
-                    .arg(cwd)
+                    .arg(std::env::join_paths([root, cwd]).map_err(io::Error::other)?)
                     .arg(&source);
                 let _ = tx.send(Update::Phase(Phase::Compiling));
                 let status = process(&mut compile, cwd, String::new(), tx, stop, 60, true)?;
@@ -147,11 +164,6 @@ pub fn run(request: RunRequest) -> Job {
                     .file_stem()
                     .and_then(|n| n.to_str())
                     .unwrap_or("Main");
-                let namespace = request.code.lines().find_map(|line| {
-                    line.trim()
-                        .strip_prefix("package ")
-                        .and_then(|s| s.split_once(';').map(|(s, _)| s.trim()))
-                });
                 exec = Command::new("java");
                 exec.arg("-cp")
                     .arg(tmp.path())
@@ -159,14 +171,21 @@ pub fn run(request: RunRequest) -> Job {
             }
             Language::Python => {
                 exec = Command::new("python3");
-                // Run the unsaved buffer while keeping imports relative to the user's file.
-                exec.args(["-u", "-c", "import sys; p,src=sys.argv[1:3]; sys.path.insert(0,p.rsplit('/',1)[0]); sys.argv=[p]; exec(compile(open(src,encoding='utf-8').read(),p,'exec'),{'__name__':'__main__','__file__':p})"]).arg(&request.path).arg(&source);
-            }
-            Language::JavaScript => {
-                exec = Command::new("node");
-                exec.args(["-e", include_str!("run-js.cjs")])
+                exec.args(["-u", "-c", include_str!("run-py.py")])
                     .arg(&request.path)
                     .arg(&source);
+            }
+            Language::JavaScript => {
+                let bootstrap_dir = tmp.path().join("runner");
+                fs::create_dir(&bootstrap_dir)?;
+                let bootstrap = bootstrap_dir.join("run-js.cjs");
+                fs::write(&bootstrap, include_str!("run-js.cjs"))?;
+                exec = Command::new("node");
+                exec.arg("--require")
+                    .arg(bootstrap)
+                    .arg("--")
+                    .arg(&request.path)
+                    .env("QUANTUM_RUN_SNAPSHOT", &source);
             }
             _ => {
                 return Err(io::Error::other(
@@ -177,6 +196,40 @@ pub fn run(request: RunRequest) -> Job {
         let _ = tx.send(Update::Phase(Phase::Running));
         process(&mut exec, cwd, request.input, tx, stop, 30, false)
     })
+}
+
+fn java_package(mut code: &str) -> Option<String> {
+    fn skip_trivia(mut source: &str) -> &str {
+        loop {
+            source = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            source = if let Some(comment) = source.strip_prefix("//") {
+                comment.split_once('\n').map_or("", |(_, rest)| rest)
+            } else if let Some(comment) = source.strip_prefix("/*") {
+                comment.split_once("*/").map_or("", |(_, rest)| rest)
+            } else {
+                return source;
+            };
+        }
+    }
+    let is_identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    code = skip_trivia(code).strip_prefix("package")?;
+    if code.starts_with(is_identifier) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    loop {
+        code = skip_trivia(code);
+        let end = code.find(|c: char| !is_identifier(c)).unwrap_or(code.len());
+        if end == 0 {
+            return None;
+        }
+        parts.push(&code[..end]);
+        code = skip_trivia(&code[end..]);
+        if code.starts_with(';') {
+            return Some(parts.join("."));
+        }
+        code = code.strip_prefix('.')?;
+    }
 }
 
 pub fn chat(workspace: PathBuf, payload: serde_json::Value) -> Job {
@@ -199,15 +252,50 @@ pub fn chat(workspace: PathBuf, payload: serde_json::Value) -> Job {
     })
 }
 
-fn pump(mut pipe: impl Read, is_error: bool, tx: Sender<Update>) {
+fn nonblocking(pipe: &impl AsFd) -> io::Result<()> {
+    let fd = pipe.as_fd().as_raw_fd();
+    // The borrowed descriptor stays owned by the pipe for both calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn feed(mut pipe: impl Write, mut input: &[u8], finished: &AtomicBool) {
+    while !input.is_empty() && !finished.load(Ordering::Relaxed) {
+        match pipe.write(input) {
+            Ok(0) => break,
+            Ok(n) => input = &input[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn pump(mut pipe: impl Read, is_error: bool, tx: Sender<Update>, finished: &AtomicBool) {
     let mut buf = [0; 4096];
     let mut pending = Vec::new();
     let mut remaining: usize = 1024 * 1024;
-    while let Ok(n) = pipe.read(&mut buf) {
-        if n == 0 {
+    loop {
+        let child_exited = finished.load(Ordering::Relaxed);
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && !child_exited => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => break,
+        };
+        let used = n.min(remaining);
+        if used == 0 && child_exited {
             break;
         }
-        let used = n.min(remaining);
         if used == 0 {
             continue;
         }
@@ -261,16 +349,26 @@ fn process(
         .spawn()
         .map_err(|e| io::Error::other(format!("Could not start {program}: {e}")))?;
     let pgid = child.id() as i32;
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    if let Err(error) = nonblocking(&stdin)
+        .and_then(|_| nonblocking(&stdout))
+        .and_then(|_| nonblocking(&stderr))
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let t1 = tx.clone();
     let t2 = tx.clone();
-    let input_thread = thread::spawn(move || {
-        let _ = stdin.write_all(input.as_bytes());
-    });
-    let reader1 = thread::spawn(move || pump(stdout, compiler, t1));
-    let reader2 = thread::spawn(move || pump(stderr, true, t2));
+    let done = Arc::new(AtomicBool::new(false));
+    let input_done = Arc::clone(&done);
+    let stdout_done = Arc::clone(&done);
+    let stderr_done = Arc::clone(&done);
+    let input_thread = thread::spawn(move || feed(stdin, input.as_bytes(), &input_done));
+    let reader1 = thread::spawn(move || pump(stdout, compiler, t1, &stdout_done));
+    let reader2 = thread::spawn(move || pump(stderr, true, t2, &stderr_done));
     let clock = Instant::now();
     let result = loop {
         match child.try_wait() {
@@ -298,6 +396,7 @@ fn process(
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);
     }
+    done.store(true, Ordering::Relaxed);
     let _ = input_thread.join();
     let _ = reader1.join();
     let _ = reader2.join();

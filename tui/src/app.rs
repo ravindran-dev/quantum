@@ -285,7 +285,7 @@ pub struct App {
 #[derive(Clone)]
 pub enum PopupAction {
     Command(CommandId),
-    Open(PathBuf, usize),
+    Open(PathBuf, Option<usize>),
     History(usize),
     Settings(usize),
     File(usize),
@@ -437,7 +437,11 @@ impl App {
                     }
                 }
                 Update::Finished(result) => {
-                    self.phase = Phase::Completed;
+                    self.phase = match result.message.as_str() {
+                        "Completed" => Phase::Completed,
+                        "Stopped" => Phase::Stopped,
+                        _ => Phase::Failed,
+                    };
                     self.run_done = Some(Instant::now());
                     if let Some(path) = self.run_path.take() {
                         self.ws.record(
@@ -571,7 +575,7 @@ impl App {
                 } else {
                     fs::metadata(&path)
                         .ok()
-                        .filter(|m| m.len() < 128 * 1024)
+                        .filter(|meta| meta.is_file() && meta.len() < 128 * 1024)
                         .and_then(|_| fs::read_to_string(&path).ok())
                         .and_then(|s| {
                             s.lines()
@@ -582,7 +586,7 @@ impl App {
                     hits.push(Choice {
                         label,
                         right: row.map_or(String::new(), |i| format!("Line {}", i + 1)),
-                        action: PopupAction::Open(path, row.unwrap_or(0)),
+                        action: PopupAction::Open(path, row),
                     });
                     if hits.len() == 120 {
                         break;
@@ -635,7 +639,7 @@ impl App {
                     matches_query(&label, &q).then(|| Choice {
                         label,
                         right: String::new(),
-                        action: PopupAction::Open(path.clone(), 0),
+                        action: PopupAction::Open(path.clone(), None),
                     })
                 })
                 .take(120)
@@ -653,7 +657,7 @@ impl App {
                             doc.language().label()
                         }
                         .into(),
-                        action: PopupAction::Open(doc.path.clone(), 0),
+                        action: PopupAction::Open(doc.path.clone(), None),
                     })
                 })
                 .collect(),
@@ -666,7 +670,7 @@ impl App {
                 .map(|p| Choice {
                     label: self.ws.path_label(p),
                     right: String::new(),
-                    action: PopupAction::Open(p.clone(), 0),
+                    action: PopupAction::Open(p.clone(), None),
                 })
                 .filter(|c| matches_query(&c.label, &q))
                 .collect(),
@@ -761,14 +765,13 @@ impl App {
             }
             Run => self.run(),
             Stop => {
-                if self.focus == Focus::Ai {
-                    if let Some(j) = &self.ai_job {
-                        j.stop();
-                    }
-                } else if let Some(j) = &self.job {
-                    j.stop();
-                } else if let Some(j) = &self.ai_job {
-                    j.stop();
+                let job = if self.focus == Focus::Ai {
+                    self.ai_job.as_ref().or(self.job.as_ref())
+                } else {
+                    self.job.as_ref().or(self.ai_job.as_ref())
+                };
+                if let Some(job) = job {
+                    job.stop();
                 }
             }
             Console => {
@@ -1291,8 +1294,21 @@ impl App {
     pub fn key(&mut self, k: KeyEvent) {
         let control = k.modifiers.contains(M::CONTROL);
         let shift = k.modifiers.contains(M::SHIFT);
-        if self.overlay.is_some() {
-            self.overlay_key(k);
+        if let Some(overlay) = &self.overlay {
+            if control && matches!(k.code, K::Char('v' | 'V')) {
+                if !matches!(
+                    overlay.dialog,
+                    Dialog::AiReview(_)
+                        | Dialog::Confirm(_)
+                        | Dialog::Message(_)
+                        | Dialog::Settings
+                        | Dialog::FileActions(_)
+                ) {
+                    self.dispatch(CommandId::Paste);
+                }
+            } else {
+                self.overlay_key(k);
+            }
             return;
         }
         if self.leader_key(k) {
@@ -1513,8 +1529,13 @@ impl App {
             K::PageDown => d.vertical(15, selection),
             K::Home => d.edge(false, selection),
             K::End => d.edge(true, selection),
-            K::Char('z') if ctrl => d.undo(k.modifiers.contains(M::SHIFT)),
-            K::Char('a') if ctrl => {
+            K::Char('z' | 'Z') if ctrl => {
+                d.undo(k.modifiers.contains(M::SHIFT));
+                if self.mode == Mode::Visual {
+                    self.mode = Mode::Normal;
+                }
+            }
+            K::Char('a' | 'A') if ctrl => {
                 d.anchor = Some(Position::default());
                 d.cursor = Position {
                     row: d.lines.len() - 1,
@@ -1522,8 +1543,14 @@ impl App {
                 };
                 self.mode = Mode::Visual;
             }
+            K::Char(_) if ctrl || k.modifiers.contains(M::ALT) => {}
             K::Backspace if insert => d.erase(true),
-            K::Delete if insert || selection => d.erase(false),
+            K::Delete if insert || selection => {
+                d.erase(false);
+                if !insert {
+                    self.mode = Mode::Normal;
+                }
+            }
             K::Enter if insert => {
                 let indent: String = d.lines[d.cursor.row][..d.cursor.byte]
                     .chars()
@@ -1541,7 +1568,11 @@ impl App {
                 self.mode = Mode::Insert;
             }
             K::Char('a') if !ctrl => {
-                d.horizontal(1, false);
+                if d.cursor.byte < d.lines[d.cursor.row].len() {
+                    d.horizontal(1, false);
+                } else {
+                    d.edge(true, false);
+                }
                 self.mode = Mode::Insert;
             }
             K::Char('v') if !ctrl => {
@@ -1560,7 +1591,10 @@ impl App {
                 d.erase(false);
                 self.mode = Mode::Normal;
             }
-            K::Char('u') => d.undo(false),
+            K::Char('u') => {
+                d.undo(false);
+                self.mode = Mode::Normal;
+            }
             K::Char('y') => self.copy(),
             K::Char('p') => {
                 let text = self.clipboard.clone();
@@ -1607,11 +1641,12 @@ impl App {
                 p.selected = p.selected.saturating_sub(1);
                 return;
             }
-            K::Down => {
-                p.selected = p.selected.saturating_add(1);
+            K::Down | K::PageDown => {
+                let selected = p
+                    .selected
+                    .saturating_add(if code == K::PageDown { 8 } else { 1 });
                 let max = self.choices().len().saturating_sub(1);
-                self.overlay.as_mut().unwrap().selected =
-                    self.overlay.as_ref().unwrap().selected.min(max);
+                self.overlay.as_mut().unwrap().selected = selected.min(max);
                 return;
             }
             K::PageUp => {
@@ -1627,7 +1662,14 @@ impl App {
             _ => return,
         }
         let selected = p.selected;
+        let requires_choice = !matches!(
+            &p.dialog,
+            Dialog::Confirm(_) | Dialog::New(..) | Dialog::Rename(_) | Dialog::Message(_)
+        );
         let choice = self.choices().into_iter().nth(selected);
+        if choice.is_none() && requires_choice {
+            return;
+        }
         let overlay = self.overlay.take().unwrap();
         match overlay.dialog {
             Dialog::Confirm(action) => self.confirm(action),
@@ -1675,16 +1717,36 @@ impl App {
                 });
                 match result {
                     Ok(new) => {
-                        for d in &mut self.docs {
-                            if let Ok(relative) = d.path.strip_prefix(&path) {
-                                d.path = if relative.as_os_str().is_empty() {
-                                    new.clone()
-                                } else {
-                                    new.join(relative)
-                                };
-                            }
+                        for doc in &mut self.docs {
+                            remap_path(&mut doc.path, &path, &new);
                         }
+                        for recent in &mut self.ws.state.recent {
+                            remap_path(recent, &path, &new);
+                        }
+                        for history in &mut self.ws.state.history {
+                            remap_path(&mut history.path, &path, &new);
+                        }
+                        if let Some(running) = &mut self.run_path {
+                            remap_path(running, &path, &new);
+                        }
+                        if let Some(edit) = &mut self.ai.saved_edit {
+                            remap_path(&mut edit.path, &path, &new);
+                        }
+                        self.ws.expanded = self
+                            .ws
+                            .expanded
+                            .drain()
+                            .map(|mut folder| {
+                                remap_path(&mut folder, &path, &new);
+                                folder
+                            })
+                            .collect();
                         self.ws.refresh();
+                        let focus = self.focus;
+                        let tree_open = self.tree_open;
+                        self.locate(&new);
+                        self.focus = focus;
+                        self.tree_open = tree_open;
                         self.tell("Renamed", false);
                     }
                     Err(e) => self.tell(e.to_string(), true),
@@ -1698,7 +1760,7 @@ impl App {
                         PopupAction::Open(p, row) => {
                             if let Err(error) = self.opened(&p) {
                                 self.tell(error.to_string(), true);
-                            } else if row > 0 {
+                            } else if let Some(row) = row {
                                 self.doc_mut().unwrap().point(row, 0, false);
                             }
                         }
@@ -1779,8 +1841,21 @@ impl App {
     }
     fn confirm(&mut self, action: Confirm) {
         match action {
+            Confirm::Quit if self.saving.is_some() => {
+                self.tell("Wait for the file to finish saving", false);
+            }
             Confirm::Quit => self.exit = true,
-            Confirm::Close(i) => self.close(i),
+            Confirm::Close(i) => {
+                if self
+                    .saving
+                    .as_ref()
+                    .is_some_and(|save| self.docs.get(i).is_some_and(|doc| doc.path == save.path))
+                {
+                    self.tell("Wait for this file to finish saving", false);
+                } else {
+                    self.close(i);
+                }
+            }
             Confirm::Delete(path) => {
                 if self
                     .saving
@@ -1807,8 +1882,11 @@ impl App {
                 });
                 match result {
                     Ok(()) => {
-                        self.docs.retain(|d| d.path != path);
-                        self.current = self.current.min(self.docs.len().saturating_sub(1));
+                        if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
+                            self.close(index);
+                        }
+                        self.ws.state.recent.retain(|recent| recent != &path);
+                        self.ws.expanded.remove(&path);
                         self.ws.refresh();
                         self.tree_index =
                             self.tree_index.min(self.ws.entries.len().saturating_sub(1));
@@ -1909,9 +1987,12 @@ impl App {
                 return;
             }
             if has(self.hits.tree) {
-                self.tree_index = self.hits.tree_top + usize::from(e.row - self.hits.tree.y);
-                self.focus = Focus::Tree;
-                self.select_tree();
+                let index = self.hits.tree_top + usize::from(e.row - self.hits.tree.y);
+                if index < self.ws.entries.len() {
+                    self.tree_index = index;
+                    self.focus = Focus::Tree;
+                    self.select_tree();
+                }
                 return;
             }
             if has(self.hits.console_tabs) {
@@ -1965,8 +2046,9 @@ impl App {
         };
         if delta != 0 {
             if has(self.hits.editor) {
+                let height = usize::from(self.hits.editor.height);
                 if let Some(d) = self.doc_mut() {
-                    d.vertical(delta, false);
+                    d.scroll(delta, height);
                 }
             } else if has(self.hits.tree) {
                 self.tree_index = self
@@ -1995,6 +2077,15 @@ fn on(value: bool) -> &'static str {
 fn matches_query(label: &str, q: &str) -> bool {
     let label = label.to_lowercase();
     q.split_whitespace().all(|word| label.contains(word))
+}
+fn remap_path(path: &mut PathBuf, old: &Path, new: &Path) {
+    if let Ok(relative) = path.strip_prefix(old) {
+        *path = if relative.as_os_str().is_empty() {
+            new.to_owned()
+        } else {
+            new.join(relative)
+        };
+    }
 }
 fn directory(p: &Path) -> PathBuf {
     if p.is_dir() {
