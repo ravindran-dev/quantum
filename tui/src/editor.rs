@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub const TAB_SIZE: usize = 4;
 const MAX_SOURCE: u64 = 2 * 1024 * 1024;
+const BRACKETS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
@@ -203,6 +204,111 @@ impl Document {
         self.replace_range(value);
         self.update_dirty();
     }
+    pub fn type_char(&mut self, ch: char) {
+        let (before, after) = self.cursor_text();
+        let close = closing_pair(ch);
+        let opener = BRACKETS.iter().find(|pair| pair.1 == ch).map(|pair| pair.0);
+        if self.selection().is_none() && (!is_quote(ch) || !ends_with_escape(before)) {
+            if (opener.is_some() || is_quote(ch)) && after.starts_with(ch) {
+                self.horizontal(1, false);
+                return;
+            }
+            if let Some(open) = opener.filter(|_| before == indentation(before)) {
+                if let Some(indent) = self.matching_indent(open, ch) {
+                    let replacement = format!("{indent}{ch}");
+                    self.anchor = Some(Position {
+                        row: self.cursor.row,
+                        byte: 0,
+                    });
+                    self.insert(&replacement);
+                    return;
+                }
+            }
+            if let Some(close) = close {
+                let language = self.language();
+                let context = scan_line(before, language, |_| {});
+                let blocked_next = after.chars().next().is_some_and(|c| {
+                    (c.is_alphanumeric()
+                        || matches!(c, '_' | '%' | '\'' | '[' | '"' | '.' | '`' | '$'))
+                        && (is_quote(ch) || context.quote != Some(c))
+                });
+                let quote_can_pair = !is_quote(ch)
+                    || (context.quote.is_none() && can_open_quote(ch, before, language));
+                if !context.comment && !blocked_next && quote_can_pair {
+                    self.insert(&format!("{ch}{close}"));
+                    self.horizontal(-1, false);
+                    return;
+                }
+            }
+        }
+        self.insert(ch.encode_utf8(&mut [0; 4]));
+    }
+    pub fn newline(&mut self) {
+        let (before, after) = self.cursor_text();
+        let indent = indentation(before);
+        let language = self.language();
+        let context = scan_line(before, language, |_| {});
+        let bracket = BRACKETS.iter().find(|pair| Some(pair.0) == context.last);
+        let python_block = language == Language::Python && context.last == Some(':');
+        if bracket.is_none() && !python_block {
+            self.insert(&format!("\n{indent}"));
+            return;
+        }
+
+        let nested = format!("{indent}{}", " ".repeat(TAB_SIZE));
+        if bracket.is_some_and(|&(open, close)| before.ends_with(open) && after.starts_with(close))
+            && self.selection().is_none()
+        {
+            let row = self.cursor.row + 1;
+            let column = cells(&nested);
+            self.insert(&format!("\n{nested}\n{indent}"));
+            self.point(row, column, false);
+        } else {
+            self.insert(&format!("\n{nested}"));
+        }
+    }
+    pub fn backspace(&mut self) {
+        let (before, after) = self.cursor_text();
+        if self.selection().is_none() && !before.is_empty() {
+            let open = before.chars().next_back().unwrap();
+            let pair = closing_pair(open).is_some_and(|close| after.starts_with(close));
+            if pair && (!is_quote(open) || !ends_with_escape(&before[..before.len() - 1])) {
+                self.checkpoint();
+                self.anchor = Some(self.adjacent(true));
+                self.cursor = self.adjacent(false);
+                self.replace_range("");
+                self.update_dirty();
+                return;
+            }
+            if before == indentation(before) {
+                let col = (self.column() - 1) / TAB_SIZE * TAB_SIZE;
+                self.anchor = Some(Position {
+                    row: self.cursor.row,
+                    byte: byte_at_col(before, col),
+                });
+                self.insert("");
+                return;
+            }
+        }
+        self.erase(true);
+    }
+    fn cursor_text(&self) -> (&str, &str) {
+        self.lines[self.cursor.row].split_at(self.cursor.byte)
+    }
+    fn matching_indent(&self, open: char, close: char) -> Option<&str> {
+        let language = self.language();
+        let mut indents = Vec::new();
+        for line in &self.lines[..self.cursor.row] {
+            scan_line(line, language, |ch| {
+                if ch == open {
+                    indents.push(indentation(line));
+                } else if ch == close {
+                    indents.pop();
+                }
+            });
+        }
+        indents.pop()
+    }
     pub fn replace_all(&mut self, value: &str) {
         self.checkpoint();
         self.lines = value.split('\n').map(str::to_owned).collect();
@@ -345,6 +451,76 @@ impl Document {
         let upper = col.saturating_sub(horizontal_margin).min(max_left);
         self.left = self.left.clamp(lower, upper.max(lower));
     }
+}
+
+fn indentation(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+fn is_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '"' | '`')
+}
+
+fn closing_pair(open: char) -> Option<char> {
+    if is_quote(open) {
+        Some(open)
+    } else {
+        BRACKETS
+            .iter()
+            .find(|pair| pair.0 == open)
+            .map(|pair| pair.1)
+    }
+}
+
+fn ends_with_escape(text: &str) -> bool {
+    text.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 != 0
+}
+
+fn can_open_quote(ch: char, before: &str, language: Language) -> bool {
+    ch != '\''
+        || before.chars().next_back().is_none_or(|prev| {
+            (language == Language::Python && "frbuFRBU".contains(prev))
+                || !(prev.is_alphanumeric()
+                    || prev == '_'
+                    || language == Language::Rust && matches!(prev, '&' | '<'))
+        })
+}
+
+#[derive(Default)]
+struct LineContext {
+    quote: Option<char>,
+    comment: bool,
+    last: Option<char>,
+}
+
+fn scan_line(line: &str, language: Language, mut visit: impl FnMut(char)) -> LineContext {
+    let mut context = LineContext::default();
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if let Some(quote) = context.quote {
+            if ch == quote && !escaped {
+                context.quote = None;
+            }
+            escaped = ch == '\\' && !escaped;
+        } else if (ch == '#' && language == Language::Python)
+            || (ch == '/'
+                && matches!(
+                    language,
+                    Language::Cpp | Language::Java | Language::JavaScript | Language::Rust
+                )
+                && line[index + 1..].starts_with(['/', '*']))
+        {
+            context.comment = true;
+            break;
+        } else if !ch.is_whitespace() {
+            context.last = Some(ch);
+            visit(ch);
+            if is_quote(ch) && can_open_quote(ch, &line[..index], language) {
+                context.quote = Some(ch);
+            }
+        }
+    }
+    context
 }
 
 pub fn next_grapheme_boundary(text: &str, byte: usize) -> usize {

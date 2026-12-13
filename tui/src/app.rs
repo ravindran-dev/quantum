@@ -1544,25 +1544,19 @@ impl App {
                 self.mode = Mode::Visual;
             }
             K::Char(_) if ctrl || k.modifiers.contains(M::ALT) => {}
-            K::Backspace if insert => d.erase(true),
+            K::Backspace if insert => d.backspace(),
             K::Delete if insert || selection => {
                 d.erase(false);
                 if !insert {
                     self.mode = Mode::Normal;
                 }
             }
-            K::Enter if insert => {
-                let indent: String = d.lines[d.cursor.row][..d.cursor.byte]
-                    .chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .collect();
-                d.insert(&format!("\n{indent}"));
-            }
+            K::Enter if insert => d.newline(),
             K::Tab if insert => {
                 let count = TAB_SIZE - d.column() % TAB_SIZE;
                 d.insert(&" ".repeat(count));
             }
-            K::Char(c) if insert && !ctrl && !c.is_control() => d.insert(&c.to_string()),
+            K::Char(c) if insert && !ctrl && !c.is_control() => d.type_char(c),
             K::Char('i') if !ctrl => {
                 d.anchor = None;
                 self.mode = Mode::Insert;

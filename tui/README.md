@@ -44,6 +44,8 @@ The built-in editor uses absolute line numbers, a reserved gutter, cursor-line h
 
 New C++, Java, and Python source files start with a runnable “Hello, world!” program. Use a valid Java class name for the filename, for example `Greeter.java`. Headers and other file types start empty.
 
+In Insert mode, brackets, quotes, and backticks close automatically. Type the closer to move past it, or press Backspace inside an empty pair to remove both characters. Enter keeps the current indentation and adds four spaces inside blocks and bracket pairs.
+
 The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
 
 Quantum AI attaches the active editor buffer when you send a message and includes recent chat turns about that file. Ask mode answers questions. Edit & Save writes valid changes directly to the active file and updates its editor buffer. Press **Ctrl+R** to view the latest saved diff. Use **u**, then **Ctrl+S**, to undo and save the reversal, or open the previous version in Local History. QuantumIDE checks the buffer and the on-disk file before saving.

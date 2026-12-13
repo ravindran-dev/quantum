@@ -496,7 +496,7 @@ fn editor_tabs_share_a_baseline_and_keep_the_current_buffer_visible() {
     compact.draw(|f| ui::render(f, &mut app)).unwrap();
     assert!(app.hits.tabs.iter().any(|(i, _)| *i == app.current));
 
-    let mut full = Terminal::new(TestBackend::new(166, 28)).unwrap();
+    let mut full = Terminal::new(TestBackend::new(172, 28)).unwrap();
     full.draw(|f| ui::render(f, &mut app)).unwrap();
     assert!(app.hits.tab_overflow.is_empty());
     assert_eq!(app.hits.tabs.len(), 5);
@@ -507,6 +507,7 @@ fn editor_tabs_share_a_baseline_and_keep_the_current_buffer_visible() {
     for &(i, tab) in &app.hits.tabs {
         assert_eq!(tab.y, row);
         assert_eq!(tab.height, 1);
+        assert_eq!(buffer[(tab.right() - 3, row)].symbol(), " ");
         assert_eq!(buffer[(tab.right() - 2, row)].symbol(), "x");
         assert_eq!(
             buffer[(tab.x, row + 1)].symbol(),
@@ -522,9 +523,23 @@ fn editor_tabs_share_a_baseline_and_keep_the_current_buffer_visible() {
     let first = app.hits.tabs[0].1;
     app.docs[0].insert("// unsaved\n");
     full.draw(|f| ui::render(f, &mut app)).unwrap();
-    let dirty_marker =
-        (first.x..first.right()).any(|col| full.backend().buffer()[(col, row)].symbol() == "*");
-    assert!(dirty_marker);
+    let buffer = full.backend().buffer();
+    assert_eq!(buffer[(first.right() - 4, row)].symbol(), "*");
+    assert_eq!(buffer[(first.right() - 3, row)].symbol(), " ");
+    assert_eq!(buffer[(first.right() - 2, row)].symbol(), "x");
+    app.ws.state.ascii = false;
+    full.draw(|f| ui::render(f, &mut app)).unwrap();
+    let buffer = full.backend().buffer();
+    let design = crate::design::Design::new(false);
+    assert_eq!(
+        buffer[(first.right() - 4, row)].symbol(),
+        design.glyph("•", "*")
+    );
+    assert_eq!(buffer[(first.right() - 3, row)].symbol(), " ");
+    assert_eq!(
+        buffer[(first.right() - 2, row)].symbol(),
+        design.glyph("×", "x")
+    );
     mouse(&mut app, first.right() - 2, first.y);
     assert!(matches!(
         app.overlay.as_ref().unwrap().dialog,
@@ -680,6 +695,100 @@ fn undo_restores_the_caret_before_a_unicode_deletion() {
     assert_eq!(doc.cursor.byte, doc.lines[1].len());
     doc.erase(true);
     assert_eq!(doc.lines[1], "");
+}
+
+#[test]
+fn insert_mode_completes_pairs_and_keeps_paste_literal() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(&file, "").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    let mods = KeyModifiers::NONE;
+    key(&mut app, KeyCode::Char('i'), mods);
+
+    for (open, close) in [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('\'', '\''),
+        ('"', '"'),
+        ('`', '`'),
+    ] {
+        key(&mut app, KeyCode::Char(open), mods);
+        let pair = format!("{open}{close}");
+        assert_eq!(app.doc().unwrap().text(), pair);
+        assert_eq!(app.doc().unwrap().cursor.byte, 1);
+        key(&mut app, KeyCode::Backspace, mods);
+        assert!(app.doc().unwrap().text().is_empty());
+        key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(app.doc().unwrap().cursor.byte, 1);
+        key(&mut app, KeyCode::Char(close), mods);
+        assert_eq!(app.doc().unwrap().text(), pair);
+        assert_eq!(app.doc().unwrap().cursor.byte, 2);
+        app.doc_mut().unwrap().replace_all("");
+    }
+
+    for ch in "([界])".chars() {
+        key(&mut app, KeyCode::Char(ch), mods);
+    }
+    assert_eq!(app.doc().unwrap().text(), "([界])");
+    app.paste("\n// unmatched (");
+    key(&mut app, KeyCode::Char('{'), mods);
+    assert_eq!(app.doc().unwrap().lines[1], "// unmatched ({");
+    app.paste("\n1");
+    key(&mut app, KeyCode::Char('\''), mods);
+    key(&mut app, KeyCode::Char('0'), mods);
+    assert_eq!(app.doc().unwrap().lines[2], "1'0");
+    app.paste("\n\"\\");
+    key(&mut app, KeyCode::Char('"'), mods);
+    assert_eq!(app.doc().unwrap().lines[3], "\"\\\"");
+}
+
+#[test]
+fn insert_mode_indents_pairs_and_aligns_closing_brackets() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(&file, "    if (ready) ").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    let mods = KeyModifiers::NONE;
+    key(&mut app, KeyCode::Char('$'), mods);
+    key(&mut app, KeyCode::Char('a'), mods);
+    key(&mut app, KeyCode::Char('{'), mods);
+    key(&mut app, KeyCode::Enter, mods);
+    assert_eq!(
+        app.doc().unwrap().text(),
+        "    if (ready) {\n        \n    }"
+    );
+    assert_eq!(app.doc().unwrap().cursor.row, 1);
+    assert_eq!(app.doc().unwrap().column(), 8);
+    key(&mut app, KeyCode::Backspace, mods);
+    assert_eq!(app.doc().unwrap().lines[1], "    ");
+    key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(app.doc().unwrap().text(), "    if (ready) {}");
+    assert_eq!(app.doc().unwrap().cursor.byte, "    if (ready) {".len());
+
+    app.doc_mut().unwrap().replace_all("");
+    app.paste("    if (ready) { // open a block");
+    key(&mut app, KeyCode::Enter, mods);
+    assert_eq!(app.doc().unwrap().column(), 8);
+    app.paste("do_work(); // this } is a comment");
+    key(&mut app, KeyCode::Enter, mods);
+    key(&mut app, KeyCode::Char('}'), mods);
+    assert_eq!(app.doc().unwrap().lines[2], "    }");
+
+    let python = temp.path().join("main.py");
+    fs::write(&python, "").unwrap();
+    app.open(&python);
+    key(&mut app, KeyCode::Char('i'), mods);
+    app.paste("def main(): # entry point");
+    key(&mut app, KeyCode::Enter, mods);
+    assert_eq!(app.doc().unwrap().column(), 4);
+    app.paste("print(\"a colon:\")");
+    key(&mut app, KeyCode::Enter, mods);
+    assert_eq!(app.doc().unwrap().column(), 4);
 }
 
 #[test]

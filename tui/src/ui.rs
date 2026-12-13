@@ -376,13 +376,18 @@ fn explorer(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     }
 }
 fn editor_tabs(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    const CHROME_WIDTH: usize = 6;
     let widths: Vec<_> = app
         .docs
         .iter()
         .map(|doc| {
             let name = doc.name();
             let icon = doc.language().icon();
-            (UnicodeWidthStr::width(name.as_str()) + UnicodeWidthStr::width(icon) + 6).clamp(11, 32)
+            (UnicodeWidthStr::width(name.as_str())
+                + UnicodeWidthStr::width(icon)
+                + CHROME_WIDTH
+                + 1)
+            .clamp(11, 32)
         })
         .collect();
     let available = usize::from(r.width.saturating_sub(1));
@@ -437,22 +442,18 @@ fn editor_tabs(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         } else {
             format!("{icon} ")
         };
-        let room = usize::from(width).saturating_sub(5 + UnicodeWidthStr::width(icon.as_str()));
+        let room =
+            usize::from(width).saturating_sub(CHROME_WIDTH + UnicodeWidthStr::width(icon.as_str()));
         let name = tab_name(&doc.name(), room, d);
         let pad = room.saturating_sub(UnicodeWidthStr::width(name.as_str()));
         let title = Line::from(vec![
             Span::raw(" "),
             line_box(icon, if active { d.blue } else { d.muted }),
             line_box(name, if active { d.text } else { d.secondary }),
-            line_box(
-                if doc.dirty {
-                    d.glyph(" ●", " *")
-                } else {
-                    "  "
-                },
-                d.blue,
-            ),
             Span::raw(" ".repeat(pad)),
+            Span::raw(" "),
+            line_box(if doc.dirty { d.glyph("•", "*") } else { " " }, d.blue),
+            Span::raw(" "),
             line_box(
                 d.glyph("× ", "x "),
                 if active { d.text } else { d.secondary },
