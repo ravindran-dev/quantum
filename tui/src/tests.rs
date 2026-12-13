@@ -890,7 +890,7 @@ fn new_source_files_open_with_runnable_boilerplate() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = App::new(Workspace::new(temp.path().to_owned()).unwrap());
     let examples = [
-        ("main.cpp", "#include <iostream>", "g++", "--version"),
+        ("main.cpp", "#include <bits/stdc++.h>", "g++", "--version"),
         ("Greeter.java", "public class Greeter", "javac", "-version"),
         ("main.py", "def main():", "python3", "--version"),
     ];

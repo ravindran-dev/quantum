@@ -1,6 +1,6 @@
 use std::path::Path;
 
-const CPP: &str = "#include <iostream>\n\nint main() {\n    std::cout << \"Hello, world!\\n\";\n    return 0;\n}\n";
+const CPP: &str = "#include <bits/stdc++.h>\n\nint main() {\n    std::cout << \"Hello, world!\\n\";\n    return 0;\n}\n";
 
 const PYTHON: &str =
     "def main():\n    print(\"Hello, world!\")\n\n\nif __name__ == \"__main__\":\n    main()\n";
