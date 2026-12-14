@@ -186,6 +186,49 @@ impl CaseStore {
         })
     }
 
+    pub fn move_cases(
+        &self,
+        from: &Path,
+        to: &Path,
+        previous: &[TestCase],
+    ) -> io::Result<Vec<TestCase>> {
+        if from == to || previous.is_empty() {
+            return Err(io::Error::other(
+                "Choose another file to move these cases to",
+            ));
+        }
+        let mut merged = Vec::new();
+        self.write(|suites| {
+            if suites.get(from).map(Vec::as_slice) != Some(previous) {
+                return Err(io::Error::other(
+                    "Test cases changed in another window. Reopen the panel to reload them.",
+                ));
+            }
+            let destination = suites.entry(to.to_owned()).or_default();
+            if destination.len() + previous.len() > MAX_CASES {
+                return Err(io::Error::other(format!(
+                    "The destination would exceed {MAX_CASES} test cases"
+                )));
+            }
+            let ids: BTreeSet<u64> = destination
+                .iter()
+                .chain(previous)
+                .map(|case| case.id)
+                .collect();
+            let mut available = (1..).filter(|id| !ids.contains(id));
+            for mut case in previous.iter().cloned() {
+                if destination.iter().any(|existing| existing.id == case.id) {
+                    case.id = available.next().unwrap();
+                }
+                destination.push(case);
+            }
+            merged = destination.clone();
+            suites.remove(from);
+            Ok(true)
+        })?;
+        Ok(merged)
+    }
+
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         if !self.0.exists() {
             return Ok(());
@@ -289,6 +332,8 @@ pub enum CaseAction {
     Edit,
     Duplicate,
     Delete,
+    Move,
+    Stop,
     Run(RunMode),
 }
 

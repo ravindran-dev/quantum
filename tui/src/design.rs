@@ -24,6 +24,7 @@ pub struct Design {
     pub selection: Color,
     pub current_line: Color,
     pub error: Color,
+    pub success: Color,
     pub warning: Color,
     pub ascii: bool,
 }
@@ -58,6 +59,7 @@ impl Design {
             selection: token(0x10263D, 235, Color::Blue),
             current_line: token(0x101F30, 234, Color::DarkGray),
             error: token(0xEF4444, 203, Color::LightRed),
+            success: token(0x6DD9A1, 114, Color::LightGreen),
             warning: token(0xF59E0B, 214, Color::LightYellow),
             ascii: ascii || term == "dumb",
         }

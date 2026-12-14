@@ -57,6 +57,7 @@ pub enum Dialog {
     FileActions(PathBuf),
     New(PathBuf, bool),
     Rename(PathBuf),
+    MoveCases,
     Confirm(Confirm),
     Message(String),
 }
@@ -66,6 +67,7 @@ pub enum Confirm {
     Close(usize),
     Delete(PathBuf),
     DeleteCase(u64),
+    MoveCases(PathBuf),
     Restore(PathBuf, String),
 }
 #[derive(Clone, Copy)]
@@ -336,6 +338,7 @@ pub struct App {
 pub enum PopupAction {
     Command(CommandId),
     Open(PathBuf, Option<usize>),
+    MoveCases(PathBuf),
     History(usize),
     Settings(usize),
     File(usize),
@@ -469,6 +472,7 @@ impl App {
         }
         self.tick_save();
         self.cases.tick();
+        self.follow_test_case_source();
         if self
             .run_done
             .is_some_and(|n| n.elapsed() > Duration::from_secs(2))
@@ -685,16 +689,24 @@ impl App {
                 })
                 .collect(),
             Dialog::Search => overlay.results.clone(),
-            Dialog::QuickOpen => self
+            Dialog::QuickOpen | Dialog::MoveCases => self
                 .ws
                 .index
                 .iter()
                 .filter_map(|path| {
                     let label = self.ws.path_label(path);
-                    matches_query(&label, &q).then(|| Choice {
+                    if !matches_query(&label, &q) {
+                        return None;
+                    }
+                    let action = match overlay.dialog {
+                        Dialog::MoveCases if !self.test_case_destination(path) => return None,
+                        Dialog::MoveCases => PopupAction::MoveCases(path.clone()),
+                        _ => PopupAction::Open(path.clone(), None),
+                    };
+                    Some(Choice {
                         label,
                         right: String::new(),
-                        action: PopupAction::Open(path.clone(), None),
+                        action,
                     })
                 })
                 .take(120)
@@ -1919,6 +1931,9 @@ impl App {
                 if let Some(c) = choice {
                     match c.action {
                         PopupAction::Command(command) => self.dispatch(command),
+                        PopupAction::MoveCases(path) => {
+                            self.overlay(Dialog::Confirm(Confirm::MoveCases(path)));
+                        }
                         PopupAction::Open(p, row) => {
                             if let Err(error) = self.opened(&p) {
                                 self.tell(error.to_string(), true);
@@ -2008,6 +2023,7 @@ impl App {
             }
             Confirm::Quit => self.exit = true,
             Confirm::DeleteCase(id) => self.remove_test_case(id),
+            Confirm::MoveCases(path) => self.move_test_cases(&path),
             Confirm::Close(i) => {
                 if self
                     .saving

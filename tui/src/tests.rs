@@ -60,6 +60,70 @@ fn test_cases_persist_by_source_and_reject_a_stale_save() {
     assert!(store.load(&source).unwrap().is_empty());
 }
 
+#[test]
+fn test_panel_moves_cases_to_another_file_and_follows_open_tabs() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bits.cpp");
+    let destination = temp.path().join("tree_of_locking.cpp");
+    fs::write(&source, "").unwrap();
+    fs::write(&destination, "").unwrap();
+    let state = temp.path().join("cases.json");
+    let mut workspace = Workspace::new(temp.path().into()).unwrap();
+    workspace.cases = CaseStore::new(state.clone());
+    let existing = sample_case(1, "existing\n", "false\n");
+    let misplaced = vec![
+        sample_case(1, "first\n", "true\n"),
+        sample_case(2, "second\n", "true\n"),
+    ];
+    workspace
+        .cases
+        .save(&source, &[], misplaced.clone())
+        .unwrap();
+    workspace
+        .cases
+        .save(&destination, &[], vec![existing.clone()])
+        .unwrap();
+    assert!(workspace
+        .cases
+        .move_cases(&source, &destination, &[])
+        .is_err());
+
+    let mut app = App::new(workspace);
+    app.open(&source);
+    let none = KeyModifiers::NONE;
+    key(&mut app, KeyCode::F(10), none);
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(app
+        .hits
+        .case_actions
+        .iter()
+        .any(|(action, _)| matches!(action, crate::test_cases::CaseAction::Move)));
+    key(&mut app, KeyCode::Char('m'), none);
+    app.paste("tree_of_locking");
+    key(&mut app, KeyCode::Enter, none);
+    assert_eq!(app.ws.cases.load(&source).unwrap(), misplaced);
+    key(&mut app, KeyCode::Enter, none);
+    assert_eq!(app.doc().unwrap().path, destination);
+    assert_eq!(app.cases.selected, 1);
+    let saved = CaseStore::new(state);
+    assert!(saved.load(&source).unwrap().is_empty());
+    let moved = saved.load(&destination).unwrap();
+    assert_eq!(&moved[0], &existing);
+    assert_eq!(moved[1].id, 3);
+    assert_eq!(moved[1].input, misplaced[0].input);
+    assert_eq!(moved[1].expected, misplaced[0].expected);
+    assert_eq!(&moved[2], &misplaced[1]);
+    key(&mut app, KeyCode::F(3), none);
+    app.tick();
+    assert_eq!(app.cases.path.as_ref(), Some(&source));
+    assert!(app.cases.cases.is_empty());
+    key(&mut app, KeyCode::F(3), none);
+    app.tick();
+    assert_eq!(app.cases.path.as_ref(), Some(&destination));
+    assert_eq!(app.cases.cases, moved);
+}
+
 fn suite_results(
     job: jobs::Job<jobs::SuiteUpdate>,
 ) -> (

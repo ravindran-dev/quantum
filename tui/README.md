@@ -52,7 +52,9 @@ After two identifier characters, QuantumIDE suggests names from open buffers and
 
 The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
 
-Open **Test Cases** with **F10** and press **n** to add a named case. Tab through the name, multiline STDIN, and multiline expected output. **Ctrl+S** saves the case automatically to local IDE state for that source file. Use **e** to edit, **d** to duplicate, and **x** to remove a case.
+Open **Test Cases** with **F10** and press **n** to add a named case. Tab through the name, multiline STDIN, and multiline expected output. **Ctrl+S** saves the case and its source-file assignment in local IDE state across launches. The Source bar shows the active file and follows tab changes after any current run finishes. Use **e** to edit, **d** to duplicate, and **x** to remove a case.
+
+Press **m** to move all cases from the displayed source to another runnable file in the workspace. Search for the destination, then press **Enter** to select it and **Enter** again to confirm. The cases are added to any existing cases at the destination, and the destination opens automatically.
 
 Press **a** to run all cases, **r** to run the selected case, or **f** to rerun failures after a fix. Each run uses the current editor buffer, compiles C++ or Java once, and runs up to four cases in parallel with separate working directories and a five-second timeout each. **F6** stops the suite. The Result tab shows the verdict and first mismatch. Tabs **2** through **5** show input, expected output, actual output, and diagnostics. **Esc** returns focus to the editor.
 

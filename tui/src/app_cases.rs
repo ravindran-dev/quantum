@@ -1,5 +1,6 @@
 use super::{clean, read_clipboard, remap_path, App, Confirm, Dialog, Focus, K, M};
 use crate::{
+    editor::Language,
     jobs::RunRequest,
     test_cases::{CaseAction, CaseEditor, Detail, RunMode, TestCase, MAX_CASES},
 };
@@ -7,6 +8,80 @@ use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::{io, path::Path};
 
 impl App {
+    pub(super) fn follow_test_case_source(&mut self) {
+        if !self.cases.open
+            || self.cases.running()
+            || self.cases.editor.is_some()
+            || self.overlay.is_some()
+        {
+            return;
+        }
+        let Some(path) = self.doc().map(|doc| &doc.path) else {
+            self.cases.open = false;
+            if self.focus == Focus::Tests {
+                self.focus = Focus::Editor;
+            }
+            return;
+        };
+        if self.cases.path.as_ref() != Some(path) {
+            let path = path.clone();
+            match self.ws.cases.load(&path) {
+                Ok(cases) => self.cases.switch(path, cases),
+                Err(error) => {
+                    self.cases.open = false;
+                    if self.focus == Focus::Tests {
+                        self.focus = Focus::Editor;
+                    }
+                    self.tell(format!("Could not load test cases. {error}"), true);
+                }
+            }
+        }
+    }
+
+    pub(super) fn test_case_destination(&self, path: &Path) -> bool {
+        self.cases.path.as_deref() != Some(path)
+            && matches!(
+                Language::of(path),
+                Language::Cpp | Language::Python | Language::Java | Language::JavaScript
+            )
+    }
+
+    pub(super) fn move_test_cases(&mut self, destination: &Path) {
+        let Some(source) = self.cases.path.clone() else {
+            return;
+        };
+        let count = self.cases.cases.len();
+        let result = self.ws.valid_path(destination).and_then(|path| {
+            if !path.is_file() || !self.test_case_destination(&path) {
+                return Err(io::Error::other("Choose another runnable source file"));
+            }
+            let cases = self
+                .ws
+                .cases
+                .move_cases(&source, &path, &self.cases.cases)?;
+            Ok((path, cases))
+        });
+        match result {
+            Ok((path, cases)) => match self.opened(&path) {
+                Ok(()) => {
+                    let first_moved = cases.len() - count;
+                    self.cases.switch(path, cases);
+                    self.cases.select(first_moved);
+                    self.focus = Focus::Tests;
+                    self.tell(format!("Moved {count} test cases"), false);
+                }
+                Err(error) => {
+                    self.cases.switch(source, Vec::new());
+                    self.tell(
+                        format!("Moved {count} cases. Could not open destination. {error}"),
+                        true,
+                    );
+                }
+            },
+            Err(error) => self.tell(error.to_string(), true),
+        }
+    }
+
     pub(super) fn toggle_test_cases(&mut self) {
         let Some(path) = self.doc().map(|doc| doc.path.clone()) else {
             self.tell("Open a source file first", true);
@@ -49,6 +124,7 @@ impl App {
             K::Char('e') | K::Enter => CaseAction::Edit,
             K::Char('d') => CaseAction::Duplicate,
             K::Char('x') | K::Delete => CaseAction::Delete,
+            K::Char('m') => CaseAction::Move,
             K::Char('a') => CaseAction::Run(RunMode::All),
             K::Char('r') => CaseAction::Run(RunMode::Selected),
             K::Char('f') => CaseAction::Run(RunMode::Failed),
@@ -91,12 +167,24 @@ impl App {
     }
 
     fn case_action(&mut self, action: CaseAction) {
+        if matches!(action, CaseAction::Stop) {
+            self.cases.stop();
+            return;
+        }
         if self.cases.running() {
             self.tell("Stop the current test run first", false);
             return;
         }
         if let CaseAction::Run(mode) = action {
             self.run_test_cases(mode);
+            return;
+        }
+        if matches!(action, CaseAction::Move) {
+            if self.cases.cases.is_empty() {
+                self.tell("Add a test case first", false);
+            } else {
+                self.overlay(Dialog::MoveCases);
+            }
             return;
         }
         if matches!(action, CaseAction::New | CaseAction::Duplicate)
@@ -136,7 +224,9 @@ impl App {
                 ));
             }
             CaseAction::Delete => self.overlay(Dialog::Confirm(Confirm::DeleteCase(case.id))),
-            CaseAction::New | CaseAction::Run(_) => unreachable!(),
+            CaseAction::New | CaseAction::Move | CaseAction::Stop | CaseAction::Run(_) => {
+                unreachable!()
+            }
         }
     }
 

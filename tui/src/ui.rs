@@ -80,7 +80,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         && (failed || compact || matches!(app.focus, Focus::Input | Focus::Output))
         && (failed || app.focus != Focus::Ai || all.height >= 25);
     let console_height = if app.cases.open {
-        (all.height / 2).clamp(9, 20)
+        (all.height / 2).clamp(10, 23)
     } else if show_console && failed && app.console.errors {
         (all.height / 3).clamp(8, 14)
     } else if show_console {
@@ -894,87 +894,125 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     }
 }
 fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
-    let [heading, actions, runs, body] = Layout::vertical([
+    app.hits.case_panel = r;
+    let frame = d
+        .block(Borders::ALL, app.focus == Focus::Tests)
+        .title(Span::styled(
+            " Test Cases ",
+            d.panel().add_modifier(Modifier::BOLD),
+        ));
+    let panel = frame.inner(r);
+    f.render_widget(frame, r);
+    let wide = panel.width >= 106;
+    let case = &mut app.cases;
+    let [heading, toolbar, body] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(if wide || case.running() { 1 } else { 2 }),
         Constraint::Min(1),
     ])
-    .areas(r);
-    app.hits.case_panel = r;
-    let case = &mut app.cases;
-    let path = case.path.as_deref().map(filename).unwrap_or_default();
+    .areas(panel);
     let passed = case
         .results
         .values()
         .filter(|result| result.verdict == Verdict::Passed)
         .count();
-    let summary = format!("  {passed}/{} passed", case.cases.len());
-    let remaining = heading.width as usize;
-    let path_width = remaining.saturating_sub(14 + summary.len() + case.status.len());
+    let summary = if case.cases.is_empty() {
+        "No cases".to_owned()
+    } else if case.results.is_empty() && case.status.is_empty() {
+        format!("{} saved", case.cases.len())
+    } else {
+        format!("{passed}/{} passed", case.cases.len())
+    };
+    let status = if case.status.is_empty() || case.status == "Finished" {
+        String::new()
+    } else {
+        format!("  {}", case.status)
+    };
+    let [source, counters] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length((summary.len() + status.len() + 3) as u16),
+    ])
+    .areas(heading);
+    let source_width = usize::from(source.width.saturating_sub(10));
+    let path = case.path.as_deref().map_or_else(String::new, |path| {
+        let label = app.ws.path_label(path);
+        if UnicodeWidthStr::width(label.as_str()) <= source_width {
+            label
+        } else {
+            clip(&filename(path), source_width)
+        }
+    });
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(" Test Cases ", d.active()),
-            line_box(summary, d.text),
-            line_box(
-                format!("  {}", case.status),
-                if case.build_error { d.error } else { d.muted },
-            ),
-            line_box(format!("  {}", clip(&path, path_width)), d.secondary),
+            line_box(" Source  ", d.secondary),
+            Span::styled(path, Style::default().add_modifier(Modifier::BOLD)),
         ]))
-        .style(d.panel()),
-        heading,
+        .style(d.panel().bg(d.raised)),
+        source,
     );
-    for (row, items) in [
-        (
-            actions,
-            [
-                (" n New ", CaseAction::New),
-                (" e Edit ", CaseAction::Edit),
-                (" d Duplicate ", CaseAction::Duplicate),
-                (" x Remove ", CaseAction::Delete),
-            ]
-            .as_slice(),
-        ),
-        (
-            runs,
-            [
-                (" a Run All ", CaseAction::Run(RunMode::All)),
-                (" r Run Case ", CaseAction::Run(RunMode::Selected)),
-                (" f Rerun Failed ", CaseAction::Run(RunMode::Failed)),
-            ]
-            .as_slice(),
-        ),
-    ] {
-        f.render_widget(Block::default().style(d.panel()), row);
-        let mut x = row.x;
-        for &(label, action) in items {
-            let width = label.len() as u16;
-            let button = Rect::new(x, row.y, width, 1);
-            if button.right() > row.right() {
-                break;
-            }
-            app.hits.case_actions.push((action, button));
-            f.render_widget(Paragraph::new(label).style(d.panel().fg(d.blue)), button);
-            x += width + 1;
-        }
-        if row == runs && case.running() && row.right().saturating_sub(x) >= 9 {
-            f.render_widget(
-                Paragraph::new("F6 Stop").style(d.panel().fg(d.warning)),
-                Rect::new(x, row.y, 8, 1),
-            );
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            line_box(summary, if passed > 0 { d.success } else { d.secondary }),
+            line_box(
+                status,
+                if case.build_error {
+                    d.error
+                } else {
+                    d.secondary
+                },
+            ),
+            Span::raw("  "),
+        ]))
+        .alignment(Alignment::Right)
+        .style(d.panel().bg(d.raised)),
+        counters,
+    );
+    let edits = [
+        ("n", "New", CaseAction::New),
+        ("e", "Edit", CaseAction::Edit),
+        ("d", "Duplicate", CaseAction::Duplicate),
+        ("x", "Remove", CaseAction::Delete),
+        ("m", "Move Cases", CaseAction::Move),
+    ];
+    let runs = [
+        ("a", "Run All", CaseAction::Run(RunMode::All)),
+        ("r", "Run Case", CaseAction::Run(RunMode::Selected)),
+        ("f", "Rerun Failed", CaseAction::Run(RunMode::Failed)),
+    ];
+    if case.running() {
+        case_buttons(
+            f,
+            toolbar,
+            &[("F6", "Stop", CaseAction::Stop)],
+            &mut app.hits,
+            d,
+        );
+    } else {
+        let [execution, editing] = if wide {
+            Layout::horizontal([Constraint::Length(42), Constraint::Min(1)]).areas(toolbar)
+        } else {
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(toolbar)
+        };
+        if case.cases.is_empty() {
+            case_buttons(f, execution, &edits[..1], &mut app.hits, d);
+        } else {
+            case_buttons(f, execution, &runs, &mut app.hits, d);
+            case_buttons(f, editing, &edits, &mut app.hits, d);
         }
     }
     let [list, info] = Layout::horizontal([
-        Constraint::Length((body.width / 3).clamp(17, 33)),
+        Constraint::Length((body.width / 4).clamp(17, 36)),
         Constraint::Min(1),
     ])
     .areas(body);
-    let list_block = d
-        .block(Borders::ALL, app.focus == Focus::Tests)
-        .title(" Cases ");
-    let list_inner = list_block.inner(list);
+    let list_block = d.block(Borders::RIGHT, false);
+    let [list_header, list_inner] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(list_block.inner(list));
     f.render_widget(list_block, list);
+    f.render_widget(
+        Paragraph::new(" Cases").style(d.panel().bg(d.raised)),
+        list_header,
+    );
     let visible = usize::from(list_inner.height.max(1));
     case.list_top = case
         .list_top
@@ -983,7 +1021,7 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         .min(case.cases.len().saturating_sub(visible));
     if case.cases.is_empty() {
         f.render_widget(
-            Paragraph::new("n to add a case").style(d.panel().fg(d.secondary)),
+            Paragraph::new(" No cases yet").style(d.panel().fg(d.secondary)),
             list_inner,
         );
     }
@@ -1006,15 +1044,34 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             ("~", d.warning)
         } else {
             match result.map(|result| result.verdict) {
-                Some(Verdict::Passed) => (d.glyph("✓", "+"), d.blue),
+                Some(Verdict::Passed) => (d.glyph("✓", "+"), d.success),
                 Some(Verdict::Stopped) => ("-", d.warning),
                 Some(_) => ("!", d.error),
                 None => (d.glyph("·", "."), d.muted),
             }
         };
-        let name = clip(&row_case.name, usize::from(row.width.saturating_sub(3)));
+        let status = if row.width < 29 {
+            ""
+        } else if case.pending.contains(&row_case.id) {
+            "Queued"
+        } else {
+            result.map_or("", |result| result.verdict.label())
+        };
+        let status_width = if status.is_empty() {
+            0
+        } else {
+            status.len() + 1
+        };
+        let name_width = usize::from(row.width.saturating_sub(4)).saturating_sub(status_width);
+        let name = clip(&row_case.name, name_width);
+        let padding = name_width.saturating_sub(UnicodeWidthStr::width(name.as_str())) + 1;
+        let suffix = if status.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", " ".repeat(padding), status)
+        };
         let style = if index == case.selected {
-            d.active()
+            d.panel().bg(d.selection).add_modifier(Modifier::BOLD)
         } else {
             d.panel()
         };
@@ -1022,6 +1079,7 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             Paragraph::new(Line::from(vec![
                 line_box(format!(" {mark} "), color),
                 Span::raw(name),
+                line_box(suffix, color),
             ]))
             .style(style),
             row,
@@ -1029,8 +1087,8 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     }
 
     let [tabs, details] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(info);
-    f.render_widget(Block::default().style(d.panel()), tabs);
-    let compact = ["1 Diff", "2 In", "3 Exp", "4 Out", "5 Err"];
+    f.render_widget(Block::default().style(d.panel().bg(d.raised)), tabs);
+    let compact = ["1 Result", "2 In", "3 Exp", "4 Out", "5 Err"];
     let mut x = tabs.x;
     for (i, &(detail, title)) in Detail::TABS.iter().enumerate() {
         let label = if tabs.width >= 51 { title } else { compact[i] };
@@ -1044,19 +1102,43 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         } else {
             d.panel()
         };
-        f.render_widget(Paragraph::new(format!(" {label} ")).style(style), rect);
+        let key = &label[..1];
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                line_box(format!(" {key}"), d.secondary),
+                Span::raw(format!("{} ", &label[1..])),
+            ]))
+            .style(style),
+            rect,
+        );
         x = rect.right();
     }
     let result = case
         .current()
         .and_then(|current| case.results.get(&current.id));
-    let title =
-        result.map(|result| format!(" {} · {} ms ", result.verdict.label(), result.elapsed_ms));
-    let block = d
-        .block(Borders::ALL, false)
-        .title(title.as_deref().unwrap_or(" Details "));
-    let inner = block.inner(details);
-    f.render_widget(block, details);
+    let [verdict, output] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(details);
+    let inner = r_inset(output, 2);
+    if let Some(result) = result.filter(|_| !case.build_error) {
+        let color = match result.verdict {
+            Verdict::Passed => d.success,
+            Verdict::Stopped => d.warning,
+            _ => d.error,
+        };
+        let label = Line::from(vec![
+            Span::styled(
+                format!("  {}", result.verdict.label()),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            line_box(format!("  {} ms", result.elapsed_ms), d.secondary),
+        ]);
+        f.render_widget(Paragraph::new(label).style(d.panel()), verdict);
+    } else if case.build_error {
+        f.render_widget(
+            Paragraph::new("  Build failed").style(d.panel().fg(d.error)),
+            verdict,
+        );
+    }
     let text = match (case.detail, case.current(), result) {
         (Detail::Errors, _, _) if case.build_error => case.build_log.clone(),
         (Detail::Input, Some(current), _) => current.input.clone(),
@@ -1084,8 +1166,8 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         (_, Some(current), _) if case.pending.contains(&current.id) => {
             "Waiting for this case to finish".into()
         }
-        (_, Some(_), _) => "Run this case to see its output".into(),
-        _ => "Add a case with input and expected output".into(),
+        (_, Some(_), _) => "Press r to run this case. Press Enter to edit it.".into(),
+        _ => "Press n to add input and expected output.".into(),
     };
     let text = if text.is_empty() {
         "<empty>".into()
@@ -1110,6 +1192,38 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     f.render_widget(Paragraph::new(view).style(d.panel()), inner);
 }
 
+fn case_buttons(
+    f: &mut Frame,
+    row: Rect,
+    buttons: &[(&str, &str, CaseAction)],
+    hits: &mut Hitboxes,
+    d: &Design,
+) {
+    let mut x = row.x;
+    for &(key, label, action) in buttons {
+        let width = (key.len() + label.len() + 3) as u16;
+        if x + width > row.right() {
+            break;
+        }
+        let rect = Rect::new(x, row.y, width, 1);
+        hits.case_actions.push((action, rect));
+        let style = match action {
+            CaseAction::Run(RunMode::All) | CaseAction::New => d.active(),
+            CaseAction::Stop => d.panel().fg(d.warning),
+            _ => d.panel(),
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                line_box(format!(" {key} "), d.secondary),
+                Span::raw(label),
+            ]))
+            .style(style),
+            rect,
+        );
+        x += width + 1;
+    }
+}
+
 fn test_case_editor(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
     let width = area.width.saturating_sub(4).min(102);
     let height = area.height.saturating_sub(2).min(29);
@@ -1120,7 +1234,11 @@ fn test_case_editor(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
         height,
     );
     f.render_widget(Clear, rect);
-    let block = d.block(Borders::ALL, true).title(" Edit Test Case ");
+    let source = app.cases.path.as_deref().map(filename).unwrap_or_default();
+    let source = clip(&source, usize::from(width.saturating_sub(20)));
+    let block = d
+        .block(Borders::ALL, true)
+        .title(format!(" Edit Test Case · {source} "));
     let inside = block.inner(rect);
     f.render_widget(block, rect);
     let [name, input, expected, footer] = Layout::vertical([
@@ -1638,6 +1756,12 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
     let (title, prompt, details, search) = match &p.dialog {
         Dialog::Palette => ("Command Palette", "Type a command", String::new(), true),
         Dialog::QuickOpen => ("Find Files", "Find a workspace file", String::new(), true),
+        Dialog::MoveCases => (
+            "Move Test Cases",
+            "Find the destination source file",
+            String::new(),
+            true,
+        ),
         Dialog::Buffers => ("Buffers", "Filter open buffers", String::new(), true),
         Dialog::Search => (
             "Workspace Search",
@@ -1690,6 +1814,16 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
                         .find(|case| case.id == *id)
                         .map_or("this test case", |case| case.name.as_str());
                     format!("Remove {name}?")
+                }
+                Confirm::MoveCases(path) => {
+                    let count = app.cases.cases.len();
+                    let source = app
+                        .cases
+                        .path
+                        .as_deref()
+                        .map(|p| app.ws.path_label(p))
+                        .unwrap_or_default();
+                    format!("Move {count} test cases from {source} to {}?\nExisting cases at the destination will be kept.", app.ws.path_label(path))
                 }
                 Confirm::Restore(path, _) => format!(
                     "Load the previous version of {} into the editor?",
@@ -1761,6 +1895,7 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
                     | Dialog::QuickOpen
                     | Dialog::Buffers
                     | Dialog::Search
+                    | Dialog::MoveCases
                     | Dialog::Recent
                     | Dialog::History
                     | Dialog::AiPrompts
