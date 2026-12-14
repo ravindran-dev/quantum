@@ -3,7 +3,7 @@ use crate::{
     completion::{self, Completion},
     editor::{Document, Position, SaveSnapshot, TAB_SIZE},
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
-    test_cases::{CaseAction, Detail, Panel as Cases},
+    test_cases::{CaseAction, Detail, Panel as Cases, TestCase},
     text_input::TextInput,
     workspace::Workspace,
 };
@@ -54,12 +54,26 @@ pub enum Dialog {
     Settings,
     AiPrompts,
     AiReview(Proposal),
+    ImportCases {
+        target: PathBuf,
+        files: Vec<PathBuf>,
+    },
+    ReviewCaseImport(CaseImport),
     FileActions(PathBuf),
     New(PathBuf, bool),
     Rename(PathBuf),
     MoveCases,
     Confirm(Confirm),
     Message(String),
+}
+#[derive(Clone)]
+pub struct CaseImport {
+    pub document: PathBuf,
+    pub target: PathBuf,
+    pub cases: Vec<TestCase>,
+    pub expected: bool,
+    pub scroll: usize,
+    pub error: Option<String>,
 }
 #[derive(Clone)]
 pub enum Confirm {
@@ -247,6 +261,7 @@ pub struct Hitboxes {
     pub ai_draft: Rect,
     pub ai_edit: Rect,
     pub ai_prompt: Rect,
+    pub ai_import: Rect,
     pub ai_review: Rect,
     pub console_tabs: Rect,
     pub case_panel: Rect,
@@ -339,6 +354,7 @@ pub enum PopupAction {
     Command(CommandId),
     Open(PathBuf, Option<usize>),
     MoveCases(PathBuf),
+    ImportCases(PathBuf),
     History(usize),
     Settings(usize),
     File(usize),
@@ -689,6 +705,7 @@ impl App {
                 })
                 .collect(),
             Dialog::Search => overlay.results.clone(),
+            Dialog::ImportCases { files, .. } => self.case_import_choices(files, &overlay.query),
             Dialog::QuickOpen | Dialog::MoveCases => self
                 .ws
                 .index
@@ -1231,7 +1248,7 @@ impl App {
         }
         let text = clean(text);
         if let Some(p) = self.overlay.as_mut() {
-            if matches!(p.dialog, Dialog::AiReview(_)) {
+            if matches!(p.dialog, Dialog::AiReview(_) | Dialog::ReviewCaseImport(_)) {
                 return;
             }
             p.query.push_str(&text.replace('\n', " "));
@@ -1465,6 +1482,7 @@ impl App {
                 if !matches!(
                     overlay.dialog,
                     Dialog::AiReview(_)
+                        | Dialog::ReviewCaseImport(_)
                         | Dialog::Confirm(_)
                         | Dialog::Message(_)
                         | Dialog::Settings
@@ -1506,6 +1524,10 @@ impl App {
             match (k.code, control, k.modifiers.contains(M::ALT)) {
                 (K::Char('e'), false, true) => {
                     self.ai.edit = !self.ai.edit;
+                    return;
+                }
+                (K::Char('i' | 'I'), false, true) => {
+                    self.start_case_import();
                     return;
                 }
                 (K::Char('t'), true, _) => {
@@ -1779,6 +1801,10 @@ impl App {
         let Some(p) = self.overlay.as_mut() else {
             return;
         };
+        if matches!(p.dialog, Dialog::ReviewCaseImport(_)) {
+            self.case_import_review_key(k);
+            return;
+        }
         if matches!(p.dialog, Dialog::AiReview(_)) {
             match k.code {
                 K::Esc | K::Enter => self.overlay = None,
@@ -1927,12 +1953,24 @@ impl App {
                 }
             }
             Dialog::Message(_) => {}
+            Dialog::ImportCases { target, .. } => {
+                if let Some(Choice {
+                    action: PopupAction::ImportCases(path),
+                    ..
+                }) = choice
+                {
+                    self.preview_case_import(path, target);
+                }
+            }
             dialog => {
                 if let Some(c) = choice {
                     match c.action {
                         PopupAction::Command(command) => self.dispatch(command),
                         PopupAction::MoveCases(path) => {
                             self.overlay(Dialog::Confirm(Confirm::MoveCases(path)));
+                        }
+                        PopupAction::ImportCases(_) => {
+                            unreachable!("case import uses its file picker")
                         }
                         PopupAction::Open(p, row) => {
                             if let Err(error) = self.opened(&p) {
@@ -2192,13 +2230,17 @@ impl App {
                 return;
             }
             if has(self.hits.ai) {
+                self.focus = Focus::Ai;
+                if has(self.hits.ai_import) {
+                    self.start_case_import();
+                    return;
+                }
                 if has(self.hits.ai_edit) {
                     self.ai.edit = !self.ai.edit;
                 }
                 if has(self.hits.ai_prompt) {
                     self.overlay(Dialog::AiPrompts);
                 }
-                self.focus = Focus::Ai;
                 if has(self.hits.ai_review) {
                     self.show_ai_edit();
                 }

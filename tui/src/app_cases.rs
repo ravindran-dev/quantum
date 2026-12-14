@@ -1,13 +1,163 @@
-use super::{clean, read_clipboard, remap_path, App, Confirm, Dialog, Focus, K, M};
+use super::{
+    clean, matches_query, read_clipboard, remap_path, App, CaseImport, Choice, Confirm, Dialog,
+    Focus, PopupAction, K, M,
+};
 use crate::{
+    case_import,
     editor::Language,
     jobs::RunRequest,
     test_cases::{CaseAction, CaseEditor, Detail, RunMode, TestCase, MAX_CASES},
 };
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use std::{io, path::Path};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
 
 impl App {
+    pub(super) fn start_case_import(&mut self) {
+        let Some(doc) = self.doc() else {
+            self.tell("Open the program that should receive the test cases", true);
+            return;
+        };
+        if !runnable(&doc.path) {
+            self.tell(
+                "Open a C++, Python, Java, or JavaScript file to receive the cases",
+                true,
+            );
+            return;
+        }
+        if self.cases.running() {
+            self.tell("Wait for the current test suite to finish", false);
+            return;
+        }
+        let target = doc.path.clone();
+        let mut files: Vec<_> = self
+            .ws
+            .index
+            .iter()
+            .filter(|path| case_import::markdown(path))
+            .cloned()
+            .collect();
+        if let Some(home) = env::var_os("HOME") {
+            if let Ok(downloads) = fs::read_dir(PathBuf::from(home).join("Downloads")) {
+                files.extend(
+                    downloads
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .filter(|path| case_import::markdown(path) && path.is_file()),
+                );
+            }
+        }
+        files.sort();
+        files.dedup();
+        self.overlay(Dialog::ImportCases { target, files });
+    }
+
+    pub(super) fn case_import_choices(&self, files: &[PathBuf], query: &str) -> Vec<Choice> {
+        let query = query.trim();
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let resolve = if let Some(tail) = query.strip_prefix("~/") {
+            home.as_ref().map(|dir| dir.join(tail))
+        } else {
+            Some(self.ws.root.join(query))
+        };
+        let typed = resolve.filter(|path| case_import::markdown(path));
+        let lower = query.to_lowercase();
+        let choice = |path: &Path| {
+            let label = home
+                .as_ref()
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .filter(|_| !path.starts_with(&self.ws.root))
+                .map_or_else(
+                    || self.ws.path_label(path),
+                    |tail| format!("~/{}", tail.display()),
+                );
+            Choice {
+                label,
+                right: String::new(),
+                action: PopupAction::ImportCases(path.to_owned()),
+            }
+        };
+        let explicit = typed.as_ref().filter(|path| path.is_file());
+        let mut choices: Vec<_> = explicit.into_iter().map(|path| choice(path)).collect();
+        choices.extend(
+            files
+                .iter()
+                .filter(|path| Some(*path) != explicit)
+                .filter_map(|path| {
+                    let found = choice(path);
+                    matches_query(&found.label, &lower).then_some(found)
+                })
+                .take(120),
+        );
+        if choices.is_empty() {
+            if let Some(path) = typed {
+                choices.push(choice(&path));
+            }
+        }
+        choices
+    }
+
+    pub(super) fn preview_case_import(&mut self, document: PathBuf, target: PathBuf) {
+        match case_import::read(&document) {
+            Ok(cases) => self.overlay(Dialog::ReviewCaseImport(CaseImport {
+                document,
+                target,
+                cases,
+                expected: false,
+                scroll: 0,
+                error: None,
+            })),
+            Err(error) => self.overlay(Dialog::Message(format!(
+                "Could not import test cases. {error}"
+            ))),
+        }
+    }
+
+    pub(super) fn case_import_review_key(&mut self, key: KeyEvent) {
+        let overlay = self.overlay.as_mut().unwrap();
+        let Dialog::ReviewCaseImport(review) = &mut overlay.dialog else {
+            return;
+        };
+        match key.code {
+            K::Esc => self.overlay = None,
+            K::Up | K::Down => {
+                overlay.selected = if key.code == K::Up {
+                    overlay.selected.saturating_sub(1)
+                } else {
+                    (overlay.selected + 1).min(review.cases.len() - 1)
+                };
+                review.scroll = 0;
+            }
+            K::Left | K::Char('1') => {
+                review.expected = false;
+                review.scroll = 0;
+            }
+            K::Right | K::Char('2') => {
+                review.expected = true;
+                review.scroll = 0;
+            }
+            K::PageUp => review.scroll = review.scroll.saturating_sub(6),
+            K::PageDown => review.scroll = review.scroll.saturating_add(6),
+            K::Enter => match self.ws.cases.append(&review.target, review.cases.clone()) {
+                Ok(cases) => {
+                    let target = review.target.clone();
+                    let count = review.cases.len();
+                    let first_imported = cases.len() - count;
+                    self.overlay = None;
+                    self.cases.switch(target, cases);
+                    self.cases.open = true;
+                    self.cases.select(first_imported);
+                    self.focus = Focus::Tests;
+                    self.tell(format!("Imported and saved {count} test cases"), false);
+                }
+                Err(error) => review.error = Some(error.to_string()),
+            },
+            _ => {}
+        }
+    }
+
     pub(super) fn follow_test_case_source(&mut self) {
         if !self.cases.open
             || self.cases.running()
@@ -39,11 +189,7 @@ impl App {
     }
 
     pub(super) fn test_case_destination(&self, path: &Path) -> bool {
-        self.cases.path.as_deref() != Some(path)
-            && matches!(
-                Language::of(path),
-                Language::Cpp | Language::Python | Language::Java | Language::JavaScript
-            )
+        self.cases.path.as_deref() != Some(path) && runnable(path)
     }
 
     pub(super) fn move_test_cases(&mut self, destination: &Path) {
@@ -433,4 +579,11 @@ impl App {
         }
         true
     }
+}
+
+fn runnable(path: &Path) -> bool {
+    matches!(
+        Language::of(path),
+        Language::Cpp | Language::Python | Language::Java | Language::JavaScript
+    )
 }

@@ -28,6 +28,126 @@ fn sample_case(id: u64, input: &str, expected: &str) -> TestCase {
 }
 
 #[test]
+fn markdown_import_preserves_every_payload_line_in_both_formats() {
+    let imported = |id, input, expected| TestCase {
+        name: format!("Case {id}"),
+        ..sample_case(id, input, expected)
+    };
+    let plain = "4\n1 2 0 -1\n\n3\n\n5\r\n1 2 3 4 -1  \r\n\r\n-1";
+    let cases = crate::case_import::parse(plain).unwrap();
+    assert_eq!(cases.len(), 2);
+    assert_eq!(cases[0], imported(1, "4\n1 2 0 -1\n", "3\n"));
+    assert_eq!(cases[1], imported(2, "5\r\n1 2 3 4 -1  \r\n", "-1"));
+
+    let labeled = concat!(
+        "# Problem samples\r\n",
+        "## Test Case 1: Indented\r\n",
+        "**Input:**\r\n",
+        "```text\r\n",
+        "  α\t \r\n\r\nOutput:\r\n",
+        "```\r\n",
+        "**Expected Output**:\r\n",
+        "~~~\r\n",
+        "yes\r\n\r\n",
+        "~~~\r\n",
+        "2nd testcase\r\n",
+        "block two\r\n",
+        "Output:  answer  "
+    );
+    let cases = crate::case_import::parse(labeled).unwrap();
+    assert_eq!(cases.len(), 2);
+    assert_eq!(cases[0].name, "Case 1 · Indented");
+    assert_eq!(cases[0].input, "  α\t \r\n\r\nOutput:\r\n");
+    assert_eq!(cases[0].expected, "yes\r\n\r\n");
+    assert_eq!(cases[1], imported(2, "block two\r\n", " answer  "));
+
+    let unlabelled_fences = "```\nInput:\n\nrow\n```\n\n~~~\nOutput:\n~~~";
+    let cases = crate::case_import::parse(unlabelled_fences).unwrap();
+    assert_eq!(cases, vec![imported(1, "Input:\n\nrow\n", "Output:\n")]);
+}
+
+#[test]
+fn markdown_import_reports_incomplete_pairs_and_unclosed_fences() {
+    for (document, error) in [
+        ("some input\n\nsome output\n\nnext input", "Line 5"),
+        (
+            "Input:\n12\nOutput:\nresult\nInput:\n23\n",
+            "missing its Output",
+        ),
+        (
+            "Sample Input 1\n123\nSample Output 2\nxyz",
+            "different case numbers",
+        ),
+        ("Input:\n```\n123\nOutput:\nabc", "Unclosed Markdown fence"),
+        (
+            "Input:\n```\nabc\n```\nadditional text\nOutput: 1",
+            "Line 5",
+        ),
+    ] {
+        assert!(
+            crate::case_import::parse(document)
+                .unwrap_err()
+                .contains(error),
+            "{document:?}"
+        );
+    }
+}
+
+#[test]
+fn quantum_ai_markdown_tool_previews_then_saves_cases_to_the_active_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace_root = temp.path().join("workspace");
+    fs::create_dir(&workspace_root).unwrap();
+    let source = workspace_root.join("main.cpp");
+    fs::write(&source, "").unwrap();
+    let document = temp.path().join("sample cases.md");
+    fs::write(&document, "one\nline 2\n\nyes\n\nlast case\n\nno").unwrap();
+    let state = temp.path().join("cases.json");
+    let mut workspace = Workspace::new(workspace_root).unwrap();
+    workspace.cases = CaseStore::new(state.clone());
+    let existing = sample_case(1, "saved", "existing");
+    workspace
+        .cases
+        .save(&source, &[], vec![existing.clone()])
+        .unwrap();
+
+    let mut app = App::new(workspace);
+    app.open(&source);
+    let none = KeyModifiers::NONE;
+    key(&mut app, KeyCode::F(8), none);
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(!app.hits.ai_import.is_empty());
+    key(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+    app.paste(document.to_str().unwrap());
+    key(&mut app, KeyCode::Enter, none);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert_eq!(app.ws.cases.load(&source).unwrap(), vec![existing.clone()]);
+    key(&mut app, KeyCode::Down, none);
+    key(&mut app, KeyCode::Char('2'), none);
+    let review = app.overlay.as_ref().unwrap();
+    assert_eq!(review.selected, 1);
+    assert!(
+        matches!(&review.dialog, crate::app::Dialog::ReviewCaseImport(batch) if batch.expected && batch.cases[1].expected == "no")
+    );
+
+    key(&mut app, KeyCode::Enter, none);
+    assert!(app.cases.open && app.focus == Focus::Tests);
+    assert_eq!(app.cases.path.as_ref(), Some(&source));
+    let saved = CaseStore::new(state).load(&source).unwrap();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0], existing);
+    assert_eq!(saved[1].input, "one\nline 2\n");
+    assert_eq!(saved[1].expected, "yes\n");
+    assert_eq!(saved[2].input, "last case\n");
+    assert_eq!(saved[2].expected, "no");
+    assert_eq!(
+        saved.iter().map(|case| case.id).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+}
+
+#[test]
 fn case_comparison_preserves_significant_whitespace_and_supports_exact_mode() {
     let mut case = sample_case(1, "", "1 2 \r\n  3\t\n");
     assert!(case.compare(b"1 2\n  3").is_none());

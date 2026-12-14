@@ -27,6 +27,7 @@ The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers.
 | F5 / F6 | Run again using current STDIN / stop |
 | F10 | Open or focus Test Cases, then close the focused panel |
 | F8 | Open or focus Quantum AI, or close it when focused |
+| Alt+I | Import test cases from Markdown while Quantum AI is focused |
 | Enter / Shift+Enter | Send a chat message / insert a newline (Alt+Enter also works) |
 | Arrows / Shift+Arrows | Move the caret / select text in the chat prompt or STDIN |
 | Ctrl+A / Ctrl+X | Select all / cut the selection in the chat prompt or STDIN |
@@ -59,6 +60,24 @@ Press **m** to move all cases from the displayed source to another runnable file
 Press **a** to run all cases, **r** to run the selected case, or **f** to rerun failures after a fix. Each run uses the current editor buffer, compiles C++ or Java once, and runs up to four cases in parallel with separate working directories and a five-second timeout each. **F6** stops the suite. The Result tab shows the verdict and first mismatch. Tabs **2** through **5** show input, expected output, actual output, and diagnostics. **Esc** returns focus to the editor.
 
 The default comparison normalizes CRLF, ignores spaces and tabs at line ends, and allows one final newline. Internal spaces and blank lines still count. Press **Alt+M** while editing a case for exact comparison. Standard output exceeding 256 KiB receives an Output Limit verdict.
+
+Open the program that should receive the cases. In **Quantum AI**, choose **Import Test Cases** or press **Alt+I**, then select a Markdown file or paste its path. The picker lists Markdown files from the workspace and Downloads. Review the input and expected output with **1** and **2**. **Enter** imports every parsed case, appends it to the active program's saved cases, and opens the F10 panel. Parsing runs locally and works without an AI API key.
+
+For plain files, alternate input and output blocks and separate each block with an empty line. For example, this imports two cases:
+
+~~~text
+4
+1 2 0 -1
+
+3
+
+1
+0
+
+0
+~~~
+
+For payloads with blank lines, use `Input` and `Output` headings with fenced blocks. The importer preserves all content inside each fence, including indentation, blank lines, trailing spaces, and line endings. Optional `Test Case` headings can name cases. A missing output or unclosed fence prevents the entire import and reports the line to fix.
 
 Quantum AI attaches the active editor buffer when you send a message and includes recent chat turns about that file. Ask mode answers questions. Edit & Save writes valid changes directly to the active file and updates its editor buffer. Press **Ctrl+R** to view the latest saved diff. Use **u**, then **Ctrl+S**, to undo and save the reversal, or open the previous version in Local History. QuantumIDE checks the buffer and the on-disk file before saving.
 

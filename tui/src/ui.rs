@@ -120,6 +120,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Some(Dialog::AiReview(_))
     ) {
         ai_review(f, all, app, &d);
+    } else if matches!(
+        app.overlay.as_ref().map(|p| &p.dialog),
+        Some(Dialog::ReviewCaseImport(_))
+    ) {
+        case_import_review(f, all, app, &d);
     } else if app.overlay.is_some() {
         overlay(f, all, app, &d);
     } else if app.cases.editor.is_some() {
@@ -1383,7 +1388,8 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     let inner = block.inner(r);
     f.render_widget(block, r);
     app.hits.ai = r;
-    let [context, history, input, keys, status] = Layout::vertical([
+    let [context, tools, history, input, keys, status] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(2),
         Constraint::Length(if inner.height >= 14 { 6 } else { 4 }),
@@ -1418,6 +1424,18 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         context,
     );
     app.hits.ai_edit = Rect::new(context.x, context.y, mode.len() as u16, 1);
+    let import = " Import Test Cases ";
+    let shortcut = " Alt+I ";
+    let width = tools.width.min((import.len() + shortcut.len()) as u16);
+    app.hits.ai_import = Rect::new(tools.x, tools.y, width, tools.height);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(import, d.active()),
+            line_box(shortcut, d.secondary),
+        ]))
+        .style(d.panel()),
+        tools,
+    );
 
     let mut lines = Vec::new();
     let width = history.width.saturating_sub(4);
@@ -1750,6 +1768,145 @@ fn ai_review(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
         footer,
     );
 }
+fn case_import_review(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
+    let overlay = app.overlay.as_mut().unwrap();
+    let Dialog::ReviewCaseImport(review) = &mut overlay.dialog else {
+        return;
+    };
+    let width = area.width.saturating_sub(4).min(108);
+    let height = area.height.saturating_sub(2).min(32);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let frame = d
+        .block(Borders::ALL, true)
+        .title(" Review Test Case Import ");
+    let [heading, body, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(if review.error.is_some() { 3 } else { 1 }),
+    ])
+    .areas(frame.inner(rect));
+    f.render_widget(frame, rect);
+    let target = app.ws.path_label(&review.target);
+    let document = filename(&review.document);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                line_box("  File  ", d.secondary),
+                Span::raw(clip(
+                    &document,
+                    usize::from(heading.width.saturating_sub(8)),
+                )),
+            ]),
+            Line::from(vec![
+                line_box(format!("  {} cases for  ", review.cases.len()), d.secondary),
+                Span::raw(target),
+            ]),
+        ])
+        .style(d.panel().bg(d.raised)),
+        heading,
+    );
+    let [list, detail] = Layout::horizontal([
+        Constraint::Length((body.width / 4).clamp(13, 26)),
+        Constraint::Min(1),
+    ])
+    .areas(body);
+    let sidebar = d.block(Borders::RIGHT, false);
+    let items = sidebar.inner(list);
+    let top = (overlay.selected + 1).saturating_sub(usize::from(items.height));
+    f.render_widget(sidebar, list);
+    for (index, case) in review
+        .cases
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(usize::from(items.height))
+    {
+        let style = if index == overlay.selected {
+            d.active()
+        } else {
+            d.panel()
+        };
+        let name = clip(&case.name, usize::from(items.width.saturating_sub(2)));
+        let row = Rect::new(items.x, items.y + (index - top) as u16, items.width, 1);
+        f.render_widget(Paragraph::new(format!(" {name}")).style(style), row);
+    }
+    let [tabs, contents] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(detail);
+    let case = &review.cases[overlay.selected];
+    let text = if review.expected {
+        &case.expected
+    } else {
+        &case.input
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " 1 Input ",
+                if review.expected {
+                    d.panel()
+                } else {
+                    d.active()
+                },
+            ),
+            Span::styled(
+                " 2 Expected ",
+                if review.expected {
+                    d.active()
+                } else {
+                    d.panel()
+                },
+            ),
+            line_box(
+                format!("  {} lines", text.split_inclusive('\n').count()),
+                d.secondary,
+            ),
+        ]))
+        .style(d.panel().bg(d.raised)),
+        tabs,
+    );
+    let contents = r_padding(contents);
+    let text = if text.is_empty() {
+        "<empty>".into()
+    } else {
+        clean(text)
+    };
+    let rows = wrapped(&text, contents.width);
+    review.scroll = review
+        .scroll
+        .min(rows.len().saturating_sub(usize::from(contents.height)));
+    let visible: Vec<_> = rows
+        .iter()
+        .skip(review.scroll)
+        .take(usize::from(contents.height))
+        .map(|row| Line::raw(row.as_str()))
+        .collect();
+    f.render_widget(Paragraph::new(visible).style(d.panel()), contents);
+    let [error, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(footer);
+    if let Some(message) = &review.error {
+        f.render_widget(
+            Paragraph::new(message.as_str())
+                .wrap(Wrap { trim: true })
+                .style(d.panel().fg(d.error)),
+            error,
+        );
+    }
+    f.render_widget(
+        Paragraph::new(if keys.width >= 72 {
+            " Enter Import All   ↑/↓ Case   1/2 Input/Expected   PgUp/Dn   Esc Cancel"
+        } else {
+            " Enter Import All   ↑/↓ Case   1/2 Tabs   Esc Cancel"
+        })
+        .style(d.panel().bg(d.raised)),
+        keys,
+    );
+}
+
 fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
     let p = app.overlay.as_ref().unwrap();
     let choices = app.choices();
@@ -1783,6 +1940,13 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
         ),
         Dialog::AiPrompts => ("Quantum AI Prompts", "Find a prompt", String::new(), true),
         Dialog::AiReview(_) => unreachable!("review uses its own renderer"),
+        Dialog::ImportCases { .. } => (
+            "Import Test Cases from Markdown",
+            "Find a Markdown file or paste its path",
+            String::new(),
+            true,
+        ),
+        Dialog::ReviewCaseImport(_) => unreachable!("case import review uses its own renderer"),
         Dialog::Settings => ("Settings", "", String::new(), false),
         Dialog::FileActions(_) => ("File Actions", "", String::new(), false),
         Dialog::New(_, dir) => (
@@ -1899,6 +2063,7 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
                     | Dialog::Recent
                     | Dialog::History
                     | Dialog::AiPrompts
+                    | Dialog::ImportCases { .. }
             ) {
             if matches!(p.dialog, Dialog::Search) && p.query.is_empty() {
                 "Type to search"
@@ -1952,6 +2117,8 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
     f.render_widget(
         Paragraph::new(if matches!(p.dialog, Dialog::Confirm(_)) {
             " Enter Confirm  ·  Esc Cancel"
+        } else if matches!(p.dialog, Dialog::ImportCases { .. }) {
+            " Paste a file path  ·  ↑/↓ Select  ·  Enter Review  ·  Esc Close"
         } else {
             " Ctrl+J/K Navigate  ·  Enter Select  ·  Esc Close"
         })

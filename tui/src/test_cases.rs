@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const MAX_CASES: usize = 64;
-const FIELD_LIMIT: usize = 256 * 1024;
+pub const FIELD_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestCase {
@@ -184,6 +184,29 @@ impl CaseStore {
             }
             Ok(true)
         })
+    }
+
+    pub fn append(&self, path: &Path, mut added: Vec<TestCase>) -> io::Result<Vec<TestCase>> {
+        let mut merged = Vec::new();
+        self.write(|suites| {
+            let current = suites.entry(path.to_owned()).or_default();
+            if current.len() + added.len() > MAX_CASES {
+                return Err(io::Error::other(format!(
+                    "{} saved + {} imported would exceed the limit of {MAX_CASES} cases",
+                    current.len(),
+                    added.len()
+                )));
+            }
+            let used: BTreeSet<_> = current.iter().map(|case| case.id).collect();
+            let mut available = (1..).filter(|id| !used.contains(id));
+            for case in &mut added {
+                case.id = available.next().unwrap();
+            }
+            current.append(&mut added);
+            merged = current.clone();
+            Ok(true)
+        })?;
+        Ok(merged)
     }
 
     pub fn move_cases(
