@@ -6,6 +6,7 @@ mod completion;
 mod design;
 mod editor;
 mod jobs;
+mod logo;
 mod test_cases;
 mod text_input;
 mod ui;
@@ -187,11 +188,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut kitty_keys = KittyKeys::default();
     kitty_keys.enable()?;
     app.ctrl_tap_supported = kitty_keys.enabled;
+    let mut logo = (kitty_keys.enabled
+        && !app.ws.state.ascii
+        && env::var_os("TMUX").is_none()
+        && env::var_os("STY").is_none())
+    .then(logo::Logo::new);
+    app.logo_image = logo.is_some();
     let mut screen = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut mouse = false;
     let mut beam = false;
     while !app.exit {
         if let Some((path, position)) = app.neovim.take() {
+            if let Some(logo) = &mut logo {
+                logo.clear()?;
+            }
             kitty_keys.disable()?;
             execute!(
                 io::stdout(),
@@ -246,7 +256,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         kitty_keys.report_modifiers(app.completion_preview().is_some())?;
-        screen.draw(|frame| ui::render(frame, &mut app))?;
+        let frame = screen.draw(|frame| ui::render(frame, &mut app))?;
+        if let Some(logo) = &mut logo {
+            logo.render(frame.area)?;
+        }
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(k) => app.key(k),
@@ -258,6 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let saved = app.ws.persist();
+    drop(logo);
     kitty_keys.disable()?;
     drop(guard);
     saved?;

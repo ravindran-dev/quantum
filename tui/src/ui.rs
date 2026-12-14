@@ -4,6 +4,7 @@ use crate::{
     design::Design,
     editor::{cells, filename, glyph_width, Language, Position, TAB_SIZE},
     jobs::Phase,
+    logo,
     test_cases::{CaseAction, Detail, RunMode, Verdict},
     text_input::TextInput,
 };
@@ -41,7 +42,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         return;
     }
     let [header, body, status] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(if app.logo_image { logo::ROWS + 1 } else { 2 }),
         Constraint::Min(1),
         Constraint::Length(1),
     ])
@@ -165,6 +166,35 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
         })
         .unwrap_or_else(|| app.ws.root.display().to_string());
     let language = app.doc().map_or("Workspace", |doc| doc.language().label());
+    let name = |text| {
+        Span::styled(
+            text,
+            Style::default().fg(d.text).add_modifier(Modifier::BOLD),
+        )
+    };
+    f.render_widget(d.block(Borders::BOTTOM, false), r);
+    if app.logo_image {
+        let inset = logo::COLUMNS + 3;
+        let width = r.width.saturating_sub(inset + 1);
+        let title = Line::from(vec![
+            name("QuantumIDE"),
+            line_box(" TUI", d.secondary),
+            divider(d),
+            line_box(format!("{glyph} "), color),
+            line_box(phase, d.text),
+        ]);
+        let path_width = usize::from(width).saturating_sub(5 + UnicodeWidthStr::width(language));
+        let workspace = Line::from(vec![
+            line_box(clip(&path, path_width), d.secondary),
+            divider(d),
+            line_box(language, d.secondary),
+        ]);
+        f.render_widget(
+            Paragraph::new(vec![title, workspace]).style(d.panel()),
+            Rect::new(r.x + inset, r.y, width, logo::ROWS),
+        );
+        return;
+    }
     let fixed = " Q   QuantumIDE TUI".len()
         + 3 * UnicodeWidthStr::width(d.glyph("  │  ", "  |  "))
         + UnicodeWidthStr::width(language)
@@ -179,7 +209,6 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
     } else {
         clip(&path, space)
     };
-    f.render_widget(d.block(Borders::BOTTOM, false), r);
     let line = Line::from(vec![
         Span::styled(
             " Q ",
@@ -188,10 +217,7 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
                 .bg(d.blue)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "  QuantumIDE",
-            Style::default().fg(d.text).add_modifier(Modifier::BOLD),
-        ),
+        name("  QuantumIDE"),
         line_box(" TUI", d.secondary),
         divider(d),
         line_box(path, d.secondary),
