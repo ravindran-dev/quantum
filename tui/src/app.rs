@@ -5,7 +5,7 @@ use crate::{
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
     test_cases::{CaseAction, Detail, Panel as Cases, TestCase},
     text_input::TextInput,
-    workspace::Workspace,
+    workspace::{Session, SessionTab, Workspace},
 };
 use crossterm::event::{
     KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, ModifierKeyCode, MouseButton,
@@ -318,6 +318,7 @@ impl Console {
 }
 pub struct App {
     pub ws: Workspace,
+    saved_session: Option<Session>,
     pub docs: Vec<Document>,
     pub current: usize,
     pub tab_start: usize,
@@ -357,7 +358,7 @@ pub enum PopupAction {
     Open(PathBuf, Option<usize>),
     MoveCases(PathBuf),
     ImportCases(PathBuf),
-    History(usize),
+    History(i64),
     Settings(usize),
     File(usize),
     AiPrompt(usize),
@@ -388,6 +389,7 @@ impl App {
     pub fn new(ws: Workspace) -> Self {
         Self {
             ws,
+            saved_session: None,
             docs: vec![],
             current: 0,
             tab_start: 0,
@@ -442,6 +444,92 @@ impl App {
     pub fn tell(&mut self, text: impl Into<String>, error: bool) {
         self.notice = Some((text.into(), error, Instant::now()));
     }
+    fn record_history(&mut self, path: &Path, kind: &str, detail: &str, snapshot: Option<&str>) {
+        if let Err(error) = self.ws.history.record(path, kind, detail, snapshot) {
+            self.tell(format!("Could not save Local History. {error}"), true);
+        }
+    }
+
+    pub fn restore_session(&mut self) -> bool {
+        let stored = match self.ws.load_session() {
+            Ok(session) => session,
+            Err(error) => {
+                self.tell(
+                    format!("Could not read the saved workspace session. {error}"),
+                    true,
+                );
+                None
+            }
+        };
+        let loaded = stored.is_some();
+        let session = stored.unwrap_or_else(|| Session {
+            tabs: self
+                .ws
+                .state
+                .recent
+                .iter()
+                .rev()
+                .map(|path| SessionTab {
+                    path: path.clone(),
+                    row: 0,
+                    column: 0,
+                    top: 0,
+                    left: 0,
+                })
+                .collect(),
+            active: self.ws.state.recent.first().cloned(),
+        });
+        let was_empty = loaded && session.tabs.is_empty();
+        for tab in &session.tabs {
+            let Ok(path) = self.ws.valid_path(&tab.path) else {
+                continue;
+            };
+            if self.docs.iter().any(|doc| doc.path == path) {
+                continue;
+            }
+            let Ok(mut doc) = Document::open(path) else {
+                continue;
+            };
+            doc.point(tab.row, tab.column, false);
+            doc.top = tab.top.min(doc.lines.len().saturating_sub(1));
+            doc.left = tab.left;
+            if session.active.as_ref() == Some(&tab.path) {
+                self.current = self.docs.len();
+            }
+            self.docs.push(doc);
+        }
+        if let Some(path) = self.doc().map(|doc| doc.path.clone()) {
+            let tree_open = self.tree_open;
+            self.locate(&path);
+            self.tree_open = tree_open;
+            self.focus = Focus::Editor;
+        }
+        self.saved_session = loaded.then_some(session);
+        was_empty || !self.docs.is_empty()
+    }
+
+    pub fn checkpoint_session(&mut self) -> io::Result<()> {
+        let session = Session {
+            tabs: self
+                .docs
+                .iter()
+                .map(|doc| SessionTab {
+                    path: doc.path.clone(),
+                    row: doc.cursor.row,
+                    column: doc.column(),
+                    top: doc.top,
+                    left: doc.left,
+                })
+                .collect(),
+            active: self.doc().map(|doc| doc.path.clone()),
+        };
+        if self.saved_session.as_ref() != Some(&session) {
+            self.ws.save_session(&session)?;
+            self.saved_session = Some(session);
+        }
+        Ok(())
+    }
+
     fn opened(&mut self, path: &Path) -> io::Result<()> {
         let path = self.ws.valid_path(path)?;
         if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
@@ -449,6 +537,7 @@ impl App {
         } else {
             self.docs.push(Document::open(path.clone())?);
             self.current = self.docs.len() - 1;
+            self.record_history(&path, "Open", "Opened file", None);
         }
         let tree_open = self.tree_open;
         self.locate(&path);
@@ -490,7 +579,11 @@ impl App {
             self.notice = None;
         }
         self.tick_save();
-        self.cases.tick();
+        if let Some(detail) = self.cases.tick() {
+            if let Some(path) = self.cases.path.clone() {
+                self.record_history(&path, "Tests", &detail, None);
+            }
+        }
         self.follow_test_case_source();
         if self
             .run_done
@@ -522,10 +615,10 @@ impl App {
                     };
                     self.run_done = Some(Instant::now());
                     if let Some(path) = self.run_path.take() {
-                        self.ws.record(
-                            path,
+                        self.record_history(
+                            &path,
                             "Run",
-                            format!(
+                            &format!(
                                 "{} · {} ms{}",
                                 result.message,
                                 result.elapsed_ms,
@@ -748,31 +841,17 @@ impl App {
                     })
                 })
                 .collect(),
-            Dialog::Recent => self
-                .ws
-                .state
-                .recent
+            Dialog::Recent => overlay
+                .results
                 .iter()
-                .filter(|p| p.is_file())
-                .map(|p| Choice {
-                    label: self.ws.path_label(p),
-                    right: String::new(),
-                    action: PopupAction::Open(p.clone(), None),
-                })
                 .filter(|c| matches_query(&c.label, &q))
+                .cloned()
                 .collect(),
-            Dialog::History => self
-                .ws
-                .state
-                .history
+            Dialog::History => overlay
+                .results
                 .iter()
-                .enumerate()
-                .map(|(i, h)| Choice {
-                    label: format!("{} · {}", h.kind, self.ws.path_label(&h.path)),
-                    right: h.detail.clone(),
-                    action: PopupAction::History(i),
-                })
-                .filter(|c| matches_query(&c.label, &q))
+                .filter(|c| matches_query(&c.label, &q) || matches_query(&c.right, &q))
+                .cloned()
                 .collect(),
             Dialog::AiPrompts => PROMPTS
                 .iter()
@@ -830,8 +909,50 @@ impl App {
                 }
             }
             Search => self.overlay(Dialog::Search),
-            Recent => self.overlay(Dialog::Recent),
-            History => self.overlay(Dialog::History),
+            Recent => {
+                let mut paths =
+                    self.ws
+                        .history
+                        .recent_files(&self.ws.root)
+                        .unwrap_or_else(|error| {
+                            self.tell(format!("Could not read saved recent files. {error}"), true);
+                            Vec::new()
+                        });
+                let mut seen: std::collections::HashSet<_> = paths.iter().cloned().collect();
+                paths.extend(
+                    self.ws
+                        .state
+                        .recent
+                        .iter()
+                        .filter(|path| path.is_file() && seen.insert((*path).clone()))
+                        .cloned(),
+                );
+                let choices = paths
+                    .into_iter()
+                    .map(|path| Choice {
+                        label: self.ws.path_label(&path),
+                        right: String::new(),
+                        action: PopupAction::Open(path, None),
+                    })
+                    .collect();
+                self.overlay(Dialog::Recent);
+                self.overlay.as_mut().unwrap().results = choices;
+            }
+            History => match self.ws.history.entries(&self.ws.root) {
+                Ok(entries) => {
+                    let choices = entries
+                        .into_iter()
+                        .map(|event| Choice {
+                            label: format!("{} · {}", event.kind, self.ws.path_label(&event.path)),
+                            right: event.detail,
+                            action: PopupAction::History(event.id),
+                        })
+                        .collect();
+                    self.overlay(Dialog::History);
+                    self.overlay.as_mut().unwrap().results = choices;
+                }
+                Err(error) => self.tell(format!("Could not open Local History. {error}"), true),
+            },
             Settings => self.overlay(Dialog::Settings),
             Explorer => {
                 self.tree_open = !(self.tree_open && self.hits.tree.width > 0);
@@ -1033,8 +1154,7 @@ impl App {
                     } else {
                         "Previous version"
                     };
-                    self.ws
-                        .record(path.clone(), "Save", detail.into(), Some(old));
+                    self.record_history(&path, "Save", detail, Some(&old));
                 }
                 if let Some(edit) = proposal {
                     if let Some(turn) = self.ai.turns.last_mut() {
@@ -1380,12 +1500,7 @@ impl App {
             }
         };
         if let Some(source) = previous {
-            self.ws.record(
-                path.to_owned(),
-                "Neovim",
-                "Previous version".into(),
-                Some(source),
-            );
+            self.record_history(path, "Neovim", "Previous version", Some(&source));
         }
         match status {
             Ok(code) if code.success() => self.tell("Returned from Neovim", false),
@@ -1920,9 +2035,7 @@ impl App {
                         for recent in &mut self.ws.state.recent {
                             remap_path(recent, &path, &new);
                         }
-                        for history in &mut self.ws.state.history {
-                            remap_path(&mut history.path, &path, &new);
-                        }
+                        let history = self.ws.history.rename(&path, &new);
                         if let Some(running) = &mut self.run_path {
                             remap_path(running, &path, &new);
                         }
@@ -1944,10 +2057,14 @@ impl App {
                         self.locate(&new);
                         self.focus = focus;
                         self.tree_open = tree_open;
-                        match cases {
-                            Ok(()) => self.tell("Renamed", false),
-                            Err(error) => self.tell(
+                        match (cases, history) {
+                            (Ok(()), Ok(())) => self.tell("Renamed", false),
+                            (Err(error), _) => self.tell(
                                 format!("File renamed. Could not move test cases. {error}"),
+                                true,
+                            ),
+                            (_, Err(error)) => self.tell(
+                                format!("File renamed. Could not move Local History. {error}"),
                                 true,
                             ),
                         }
@@ -1982,22 +2099,23 @@ impl App {
                                 self.doc_mut().unwrap().point(row, 0, false);
                             }
                         }
-                        PopupAction::History(i) => {
-                            if let Some(h) = self.ws.state.history.get(i).cloned() {
-                                if let Some(snapshot) = h.snapshot {
-                                    self.overlay(Dialog::Confirm(Confirm::Restore(
-                                        h.path, snapshot,
-                                    )));
-                                } else {
-                                    self.overlay(Dialog::Message(format!(
-                                        "{}\n{}\nUnix time {}",
-                                        self.ws.path_label(&h.path),
-                                        h.detail,
-                                        h.timestamp
-                                    )));
-                                }
+                        PopupAction::History(id) => match self.ws.history.load(id) {
+                            Ok((event, Some(snapshot))) => {
+                                self.overlay(Dialog::Confirm(Confirm::Restore(
+                                    event.path, snapshot,
+                                )));
                             }
-                        }
+                            Ok((event, None)) => {
+                                self.overlay(Dialog::Message(format!(
+                                    "{}\n{}\nUnix time {}",
+                                    self.ws.path_label(&event.path),
+                                    event.detail,
+                                    event.timestamp
+                                )));
+                            }
+                            Err(error) => self
+                                .tell(format!("Could not read the history entry. {error}"), true),
+                        },
                         PopupAction::Settings(i) => {
                             if i == 0 {
                                 self.ws.state.ascii = !self.ws.state.ascii;

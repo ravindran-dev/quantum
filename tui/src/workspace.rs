@@ -1,6 +1,7 @@
 use crate::{
     boilerplate,
     editor::{atomic_write, filename},
+    history::{HistoryStore, LegacyHistory},
     test_cases::CaseStore,
 };
 use serde::{Deserialize, Serialize};
@@ -18,18 +19,25 @@ pub struct Entry {
     pub depth: usize,
     pub dir: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub struct History {
-    pub timestamp: u64,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTab {
     pub path: PathBuf,
-    pub kind: String,
-    pub detail: String,
-    pub snapshot: Option<String>,
+    pub row: usize,
+    pub column: usize,
+    pub top: usize,
+    pub left: usize,
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub tabs: Vec<SessionTab>,
+    pub active: Option<PathBuf>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct State {
     pub recent: Vec<PathBuf>,
-    pub history: Vec<History>,
+    #[serde(default)]
+    history: Vec<LegacyHistory>,
     pub ascii: bool,
     #[serde(default = "mouse_enabled")]
     pub mouse: bool,
@@ -57,19 +65,35 @@ pub struct Workspace {
     pub expanded: HashSet<PathBuf>,
     pub state: State,
     pub cases: CaseStore,
+    pub history: HistoryStore,
     state_path: PathBuf,
+    #[cfg(test)]
+    _test_state: Option<tempfile::TempDir>,
 }
 impl Workspace {
+    #[cfg(not(test))]
     pub fn new(root: PathBuf) -> io::Result<Self> {
-        let root = root.canonicalize()?;
-        if !root.is_dir() {
-            return Err(io::Error::other("Workspace must be a directory"));
-        }
         let state_dir = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
             .unwrap_or_else(std::env::temp_dir)
             .join("quantumide-tui");
+        Self::with_state_dir(root, &state_dir)
+    }
+
+    #[cfg(test)]
+    pub fn new(root: PathBuf) -> io::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let mut workspace = Self::with_state_dir(root, directory.path())?;
+        workspace._test_state = Some(directory);
+        Ok(workspace)
+    }
+
+    pub fn with_state_dir(root: PathBuf, state_dir: &Path) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::other("Workspace must be a directory"));
+        }
         let key = root
             .as_os_str()
             .as_encoded_bytes()
@@ -78,10 +102,13 @@ impl Workspace {
                 (hash ^ u64::from(*byte)).wrapping_mul(1099511628211)
             });
         let state_path = state_dir.join(format!("{key:016x}.json"));
-        let state = fs::read(&state_path)
+        let mut state: State = fs::read(&state_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let history = HistoryStore::new(state_dir.join("history.sqlite3"));
+        history.migrate(&format!("{key:016x}"), &state.history)?;
+        state.history.clear();
         let mut workspace = Self {
             root,
             entries: vec![],
@@ -89,7 +116,10 @@ impl Workspace {
             expanded: HashSet::new(),
             state,
             cases: CaseStore::new(state_dir.join("test-cases.json")),
+            history,
             state_path,
+            #[cfg(test)]
+            _test_state: None,
         };
         workspace.refresh();
         Ok(workspace)
@@ -167,22 +197,19 @@ impl Workspace {
         self.state.recent.insert(0, path);
         self.state.recent.truncate(80);
     }
-    pub fn record(&mut self, path: PathBuf, kind: &str, detail: String, snapshot: Option<String>) {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.state.history.insert(
-            0,
-            History {
-                timestamp,
-                path,
-                kind: kind.to_owned(),
-                detail,
-                snapshot,
-            },
-        );
-        self.state.history.truncate(60);
+    pub fn load_session(&self) -> io::Result<Option<Session>> {
+        match fs::read(self.state_path.with_extension("session.json")) {
+            Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    pub fn save_session(&self, session: &Session) -> io::Result<()> {
+        fs::create_dir_all(self.state_path.parent().unwrap())?;
+        atomic_write(
+            &self.state_path.with_extension("session.json"),
+            &serde_json::to_vec(session)?,
+        )
     }
     pub fn persist(&self) -> io::Result<()> {
         fs::create_dir_all(self.state_path.parent().unwrap())?;

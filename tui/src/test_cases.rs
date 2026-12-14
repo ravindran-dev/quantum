@@ -377,6 +377,8 @@ pub struct Panel {
     pub status: &'static str,
     failed: BTreeSet<u64>,
     job: Option<Job<SuiteUpdate>>,
+    run_total: usize,
+    run_passed: usize,
 }
 
 impl Panel {
@@ -454,6 +456,8 @@ impl Panel {
             });
         }
         self.pending = cases.iter().map(|case| case.id).collect();
+        self.run_total = cases.len();
+        self.run_passed = 0;
         self.results.retain(|id, _| !self.pending.contains(id));
         self.build_error = false;
         self.build_log.clear();
@@ -463,12 +467,13 @@ impl Panel {
         Ok(())
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> Option<String> {
         let updates: Vec<_> = self
             .job
             .as_ref()
             .map(|job| job.rx.try_iter().take(16).collect())
             .unwrap_or_default();
+        let mut completed = None;
         for update in updates {
             match update {
                 SuiteUpdate::Compiling => self.status = "Compiling",
@@ -478,6 +483,7 @@ impl Panel {
                     self.pending.remove(&result.id);
                     match result.verdict {
                         Verdict::Passed => {
+                            self.run_passed += 1;
                             self.failed.remove(&result.id);
                         }
                         Verdict::Stopped => {}
@@ -503,8 +509,14 @@ impl Panel {
                     };
                     self.pending.clear();
                     self.job = None;
+                    completed = Some(if self.status == "Finished" {
+                        format!("{}/{} passed", self.run_passed, self.run_total)
+                    } else {
+                        self.status.to_owned()
+                    });
                 }
             }
         }
+        completed
     }
 }

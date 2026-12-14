@@ -181,6 +181,117 @@ fn test_cases_persist_by_source_and_reject_a_stale_save() {
 }
 
 #[test]
+fn workspace_restores_all_tabs_and_keeps_saved_versions_from_both_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let state = temp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let first = root.join("first.cpp");
+    let second = root.join("second.cpp");
+    fs::write(&first, "first old\n").unwrap();
+    fs::write(&second, "second old\n").unwrap();
+    let workspace = || Workspace::with_state_dir(root.clone(), &state).unwrap();
+    let mut main = App::new(workspace());
+    let mut other = App::new(workspace());
+    main.open(&first);
+    main.doc_mut().unwrap().replace_all("first new\n");
+    key(&mut main, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    other.open(&second);
+    other.doc_mut().unwrap().replace_all("second new\n");
+    key(&mut other, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while main.saving_current() || other.saving_current() {
+        assert!(Instant::now() < deadline);
+        main.tick();
+        other.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    main.open(&second);
+    main.doc_mut().unwrap().point(0, 4, false);
+    main.checkpoint_session().unwrap();
+    drop(main);
+    drop(other);
+
+    let mut reopened = App::new(workspace());
+    assert!(reopened.restore_session());
+    assert_eq!(
+        reopened
+            .docs
+            .iter()
+            .map(|doc| &doc.path)
+            .collect::<Vec<_>>(),
+        [&first, &second]
+    );
+    assert_eq!(reopened.doc().unwrap().path, second);
+    assert_eq!(reopened.doc().unwrap().column(), 4);
+    key(&mut reopened, KeyCode::Char('3'), KeyModifiers::ALT);
+    let recent = reopened.choices();
+    assert_eq!(recent.len(), 2);
+    assert!(recent.iter().any(|choice| choice.label == "first.cpp"));
+    assert!(recent.iter().any(|choice| choice.label == "second.cpp"));
+    key(&mut reopened, KeyCode::Esc, KeyModifiers::NONE);
+    let history = reopened.ws.history.entries(&root).unwrap();
+    for (path, before) in [(&first, "first old\n"), (&second, "second old\n")] {
+        let saved = history
+            .iter()
+            .find(|entry| entry.kind == "Save" && &entry.path == path)
+            .unwrap();
+        assert_eq!(
+            reopened.ws.history.load(saved.id).unwrap().1.as_deref(),
+            Some(before)
+        );
+    }
+    key(&mut reopened, KeyCode::Char('4'), KeyModifiers::ALT);
+    reopened.paste("save first.cpp");
+    assert_eq!(reopened.choices().len(), 1);
+    key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(reopened.doc().unwrap().text(), "first old\n");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "first new\n");
+}
+
+#[test]
+fn old_workspace_history_migrates_once_and_follows_the_file_across_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    let nested = root.join("folder");
+    let state = temp.path().join("state");
+    fs::create_dir_all(&nested).unwrap();
+    let path = nested.join("main.cpp");
+    fs::write(&path, "current\n").unwrap();
+    let workspace = || Workspace::with_state_dir(root.clone(), &state).unwrap();
+    workspace().persist().unwrap();
+    let old_state = fs::read_dir(&state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entry = serde_json::json!({"timestamp": 1, "path": path, "kind": "Save", "detail": "Previous version", "snapshot": "previous\n"});
+    fs::write(
+        old_state,
+        serde_json::to_vec(&serde_json::json!({
+            "recent": [&path], "history": [entry.clone(), entry], "ascii": true, "mouse": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut app = App::new(workspace());
+    assert!(app.restore_session());
+    assert_eq!(app.doc().unwrap().path, path);
+    app.checkpoint_session().unwrap();
+    assert!(app.ws.load_session().unwrap().is_some());
+    assert_eq!(workspace().history.entries(&root).unwrap().len(), 2);
+    let different = Workspace::with_state_dir(nested.clone(), &state).unwrap();
+    let entries = different.history.entries(&nested).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        different.history.load(entries[0].id).unwrap().1.as_deref(),
+        Some("previous\n")
+    );
+}
+
+#[test]
 fn test_panel_moves_cases_to_another_file_and_follows_open_tabs() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("bits.cpp");
@@ -438,6 +549,11 @@ fn test_panel_edits_multiline_cases_and_reruns_only_failures() {
     wait(&mut app);
     assert_eq!(app.cases.results[&1].verdict, Verdict::Passed);
     assert_eq!(app.cases.results[&2].verdict, Verdict::WrongAnswer);
+    let tests = app.ws.history.entries(&app.ws.root).unwrap();
+    assert_eq!(
+        (&*tests[0].kind, &*tests[0].detail),
+        ("Tests", "1/2 passed")
+    );
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
     let input = app.hits.case_input;
@@ -954,7 +1070,9 @@ fn ai_edits_save_and_refuse_stale_source() {
     assert_eq!(app.doc().unwrap().text(), saved);
     assert!(!app.doc().unwrap().dirty);
     assert!(app.focus == Focus::Ai);
-    assert_eq!(app.ws.state.history[0].snapshot.as_deref(), Some(original));
+    let entries = app.ws.history.entries(&app.ws.root).unwrap();
+    let (_, snapshot) = app.ws.history.load(entries[0].id).unwrap();
+    assert_eq!(snapshot.as_deref(), Some(original));
 
     key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
     let mut terminal = Terminal::new(TestBackend::new(80, 22)).unwrap();
@@ -1516,12 +1634,10 @@ fn renaming_a_folder_preserves_open_files_and_deleting_another_tab_preserves_foc
         app.open(path);
     }
     app.open(&paths[1]);
-    app.ws.record(
-        paths[1].clone(),
-        "Save",
-        "Earlier".into(),
-        Some("old".into()),
-    );
+    app.ws
+        .history
+        .record(&paths[1], "Save", "Earlier", Some("old"))
+        .unwrap();
     app.focus = Focus::Tree;
     app.tree_index = app
         .ws
@@ -1538,7 +1654,7 @@ fn renaming_a_folder_preserves_open_files_and_deleting_another_tab_preserves_foc
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let new_path = root.join("new/b.txt");
     assert_eq!(app.doc().unwrap().path, new_path);
-    assert_eq!(app.ws.state.history[0].path, new_path);
+    assert_eq!(app.ws.history.entries(root).unwrap()[0].path, new_path);
     assert!(app.ws.state.recent.contains(&new_path));
     assert!(app.ws.expanded.contains(&root.join("new")));
     app.tree_index = app

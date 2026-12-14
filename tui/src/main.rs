@@ -5,6 +5,7 @@ mod case_import;
 mod completion;
 mod design;
 mod editor;
+mod history;
 mod jobs;
 mod logo;
 mod test_cases;
@@ -29,7 +30,7 @@ use std::{
     io::{self, IsTerminal},
     path::PathBuf,
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct TerminalGuard;
@@ -139,9 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if ascii_requested {
         app.ws.state.ascii = true;
     }
+    let restored = app.restore_session();
     if target.is_file() {
         app.open(&target);
-    } else {
+    } else if !restored {
         let file = app
             .ws
             .state
@@ -197,6 +199,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut screen = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut mouse = false;
     let mut beam = false;
+    let mut session_checked = Instant::now();
     while !app.exit {
         if let Some((path, position)) = app.neovim.take() {
             if let Some(logo) = &mut logo {
@@ -240,6 +243,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         app.tick();
+        if session_checked.elapsed() >= Duration::from_secs(1) {
+            session_checked = Instant::now();
+            if let Err(error) = app.checkpoint_session() {
+                app.tell(
+                    format!("Could not save the workspace session. {error}"),
+                    true,
+                );
+            }
+        }
         let insert_cursor = (app.cases.editor.is_some()
             || matches!(app.focus, app::Focus::Ai | app::Focus::Input)
             || app.focus == app::Focus::Editor && app.mode == app::Mode::Insert)
@@ -270,7 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let saved = app.ws.persist();
+    let saved = app.checkpoint_session().and_then(|_| app.ws.persist());
     drop(logo);
     kitty_keys.disable()?;
     drop(guard);

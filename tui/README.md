@@ -1,6 +1,6 @@
 # QuantumIDE TUI
 
-The native Linux terminal client works on a local directory. It stores recent files and run and save history in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Each save records the previous version. Use Local History to load that version in an editor buffer, then review and save it.
+The native Linux terminal client works on a local directory. It remembers open tabs, the active file, and cursor positions for each workspace. It saves opens, file versions, runs, and test suite results as they happen in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Local History (**Alt+4**) lists the records from all sessions for files in the current workspace. Each save records the previous version. Select a version in Local History to load it into an editor buffer, then review it and save it to disk with **Ctrl+S**.
 
 ```sh
 ./tui/install-dmon.sh
