@@ -957,18 +957,13 @@ fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
                 if *error { d.error } else { d.secondary },
             ),
         ]);
-    } else if app.focus == Focus::Editor
-        && app.mode == Mode::Insert
-        && app.overlay.is_none()
-        && app
-            .doc()
-            .and_then(|doc| app.completion.as_ref()?.preview(doc))
-            .is_some()
-    {
-        text.extend([
-            divider(d),
-            line_box("Ctrl+Space accept  Alt+/ next", d.muted),
-        ]);
+    } else if app.completion_preview().is_some() {
+        let hint = if app.ctrl_tap_supported {
+            "Tap Ctrl to accept  Alt+/ next"
+        } else {
+            "Ctrl+Space accept  Alt+/ next"
+        };
+        text.extend([divider(d), line_box(hint, d.muted)]);
     } else if r.width >= 119 {
         text.extend([
             divider(d),

@@ -938,6 +938,49 @@ fn inline_completion_is_optional_and_inserts_only_the_selected_suffix() {
 }
 
 #[test]
+fn kitty_accepts_a_control_tap_without_using_control_chords() {
+    use crossterm::event::{KeyEventKind, ModifierKeyCode};
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(&file, "").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.ctrl_tap_supported = true;
+    app.open(&file);
+    let ctrl = KeyCode::Modifier(ModifierKeyCode::LeftControl);
+    let send_ctrl = |app: &mut App, kind| {
+        app.key(KeyEvent::new_with_kind(ctrl, KeyModifiers::CONTROL, kind));
+    };
+    key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    app.paste("int computeTotal() { return 1; }\n");
+    for ch in "comp".chars() {
+        key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+
+    send_ctrl(&mut app, KeyEventKind::Release);
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+    send_ctrl(&mut app, KeyEventKind::Press);
+    key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    send_ctrl(&mut app, KeyEventKind::Release);
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+
+    key(&mut app, KeyCode::Char('/'), KeyModifiers::ALT);
+    send_ctrl(&mut app, KeyEventKind::Press);
+    app.cancel_ctrl_tap();
+    send_ctrl(&mut app, KeyEventKind::Release);
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+
+    send_ctrl(&mut app, KeyEventKind::Press);
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+    send_ctrl(&mut app, KeyEventKind::Release);
+    assert_eq!(app.doc().unwrap().lines[1], "computeTotal");
+
+    key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+    key(&mut app, KeyCode::Char('Z'), KeyModifiers::CONTROL);
+    assert_eq!(app.doc().unwrap().lines[1], "computeTotal");
+}
+
+#[test]
 fn completions_suggest_builtins_and_ignore_literals_and_comments() {
     use crate::completion;
     let temp = tempfile::tempdir().unwrap();

@@ -7,7 +7,8 @@ use crate::{
     workspace::Workspace,
 };
 use crossterm::event::{
-    KeyCode as K, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, ModifierKeyCode, MouseButton,
+    MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use std::sync::{
@@ -301,6 +302,8 @@ pub struct App {
     pub exit: bool,
     pub hits: Hitboxes,
     pub completion: Option<Completion>,
+    pub ctrl_tap_supported: bool,
+    ctrl_pressed: Option<(ModifierKeyCode, Instant)>,
     input_drag: Option<Focus>,
     leader: Option<(Option<char>, Instant)>,
     pub neovim: Option<(PathBuf, Position)>,
@@ -376,6 +379,8 @@ impl App {
             exit: false,
             hits: Hitboxes::default(),
             completion: None,
+            ctrl_tap_supported: false,
+            ctrl_pressed: None,
             input_drag: None,
             leader: None,
             neovim: None,
@@ -1178,6 +1183,7 @@ impl App {
         }
     }
     pub fn paste(&mut self, text: &str) {
+        self.cancel_ctrl_tap();
         self.completion = None;
         let text = clean(text);
         if let Some(p) = self.overlay.as_mut() {
@@ -1322,17 +1328,72 @@ impl App {
         }
     }
 
-    pub fn key(&mut self, k: KeyEvent) {
+    pub fn completion_preview(&self) -> Option<(&str, &str)> {
+        if self.focus != Focus::Editor || self.mode != Mode::Insert || self.overlay.is_some() {
+            return None;
+        }
+        self.completion.as_ref()?.preview(self.doc()?)
+    }
+
+    fn accept_completion(&mut self) {
+        if let Some((_, suffix)) = self.completion_preview() {
+            let suffix = suffix.to_owned();
+            self.completion = None;
+            self.doc_mut().unwrap().insert(&suffix);
+        }
+    }
+
+    pub fn cancel_ctrl_tap(&mut self) {
+        self.ctrl_pressed = None;
+    }
+
+    fn modifier_key(&mut self, modifier: ModifierKeyCode, k: KeyEvent) {
+        let ctrl = matches!(
+            modifier,
+            ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl
+        );
+        if self.ctrl_tap_supported && ctrl && k.modifiers.difference(M::CONTROL).is_empty() {
+            match k.kind {
+                KeyEventKind::Press
+                    if self.ctrl_pressed.is_none() && self.completion_preview().is_some() =>
+                {
+                    self.ctrl_pressed = Some((modifier, Instant::now()));
+                }
+                KeyEventKind::Release
+                    if self.ctrl_pressed.take().is_some_and(|(pressed, at)| {
+                        pressed == modifier && at.elapsed() <= Duration::from_millis(500)
+                    }) =>
+                {
+                    self.accept_completion()
+                }
+                _ => self.cancel_ctrl_tap(),
+            }
+        } else if k.kind != KeyEventKind::Release || ctrl {
+            self.cancel_ctrl_tap();
+        }
+    }
+
+    pub fn key(&mut self, mut k: KeyEvent) {
+        if let K::Modifier(modifier) = k.code {
+            self.modifier_key(modifier, k);
+            return;
+        }
+        if k.kind == KeyEventKind::Release {
+            return;
+        }
+        self.cancel_ctrl_tap();
+        // Crossterm substitutes the shifted character from Kitty's alternate key
+        // code and clears Shift. Preserve shifted letter shortcuts.
+        if self.ctrl_tap_supported
+            && k.modifiers.contains(M::CONTROL)
+            && matches!(k.code, K::Char(ch) if ch.is_ascii_uppercase())
+        {
+            k.modifiers.insert(M::SHIFT);
+        }
         if self.focus == Focus::Editor && self.mode == Mode::Insert && self.overlay.is_none() {
             match (k.code, k.modifiers) {
-                (K::Char(' '), M::CONTROL) => {
-                    if let Some(completion) = self.completion.take() {
-                        if let Some(doc) = self.doc_mut() {
-                            if let Some((_, suffix)) = completion.preview(doc) {
-                                doc.insert(suffix);
-                            }
-                        }
-                    }
+                (K::Char(' '), M::CONTROL) if !self.ctrl_tap_supported => {
+                    self.accept_completion();
                     return;
                 }
                 (K::Char('/'), M::ALT) => {
@@ -1991,6 +2052,7 @@ impl App {
             return;
         }
         if !matches!(e.kind, MouseEventKind::Moved) {
+            self.cancel_ctrl_tap();
             self.completion = None;
         }
         let has =

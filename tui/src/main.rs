@@ -13,9 +13,9 @@ use app::App;
 use crossterm::{
     cursor::{SetCursorStyle, Show},
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -44,7 +44,11 @@ impl Drop for TerminalGuard {
     }
 }
 
-struct KittyKeys(bool);
+#[derive(Default)]
+struct KittyKeys {
+    enabled: bool,
+    modifier_events: bool,
+}
 impl KittyKeys {
     fn enable(&mut self) -> io::Result<()> {
         if env::var_os("KITTY_WINDOW_ID").is_some()
@@ -52,16 +56,45 @@ impl KittyKeys {
         {
             execute!(
                 io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+                EnableFocusChange
             )?;
-            self.0 = true;
+            self.enabled = true;
         }
         Ok(())
     }
-    fn disable(&mut self) -> io::Result<()> {
-        if self.0 {
+
+    fn report_modifiers(&mut self, enabled: bool) -> io::Result<()> {
+        if !self.enabled || self.modifier_events == enabled {
+            return Ok(());
+        }
+        if enabled {
+            use KeyboardEnhancementFlags as Flags;
+            execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(
+                    Flags::DISAMBIGUATE_ESCAPE_CODES
+                        | Flags::REPORT_EVENT_TYPES
+                        | Flags::REPORT_ALTERNATE_KEYS
+                        | Flags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
+                )
+            )?;
+        } else {
             execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
-            self.0 = false;
+        }
+        self.modifier_events = enabled;
+        Ok(())
+    }
+
+    fn disable(&mut self) -> io::Result<()> {
+        self.report_modifiers(false)?;
+        if self.enabled {
+            execute!(
+                io::stdout(),
+                DisableFocusChange,
+                PopKeyboardEnhancementFlags
+            )?;
+            self.enabled = false;
         }
         Ok(())
     }
@@ -149,8 +182,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         previous_hook(info);
     }));
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
-    let mut kitty_keys = KittyKeys(false);
+    let mut kitty_keys = KittyKeys::default();
     kitty_keys.enable()?;
+    app.ctrl_tap_supported = kitty_keys.enabled;
     let mut screen = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut mouse = false;
     let mut beam = false;
@@ -208,10 +242,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             )?;
         }
+        kitty_keys.report_modifiers(app.completion_preview().is_some())?;
         screen.draw(|frame| ui::render(frame, &mut app))?;
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
+                Event::Key(k) => app.key(k),
+                Event::FocusLost => app.cancel_ctrl_tap(),
                 Event::Mouse(e) => app.mouse(e),
                 Event::Paste(text) => app.paste(&text),
                 _ => {}
