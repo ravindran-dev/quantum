@@ -111,14 +111,14 @@ impl Drop for KittyKeys {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let mut target = None;
-    let mut ascii = false;
+    let mut ascii_requested = false;
     for arg in &mut args {
         if arg == "--help" || arg == "-h" {
             println!("QuantumIDE TUI\nUsage: quantumide [--ascii] [directory-or-file]\nF1 opens the command palette. Ctrl+Q quits.");
             return Ok(());
         }
         if arg == "--ascii" {
-            ascii = true;
+            ascii_requested = true;
         } else if target.replace(PathBuf::from(arg)).is_some() {
             return Err("Specify one workspace directory or source file".into());
         }
@@ -136,7 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_owned()
     };
     let mut app = App::new(workspace::Workspace::new(root)?);
-    if ascii {
+    if ascii_requested {
         app.ws.state.ascii = true;
     }
     if target.is_file() {
@@ -189,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     kitty_keys.enable()?;
     app.ctrl_tap_supported = kitty_keys.enabled;
     let mut logo = (kitty_keys.enabled
-        && !app.ws.state.ascii
+        && !ascii_requested
         && env::var_os("TMUX").is_none()
         && env::var_os("STY").is_none())
     .then(logo::Logo::new);

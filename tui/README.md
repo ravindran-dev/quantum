@@ -8,7 +8,7 @@ quantumide ~/workspace
 quantumide ~/workspace/main.cpp
 ```
 
-The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers. It opens Kitty in the Quantum repository. The original QuantumIDE logo appears in the header in a direct Kitty session. Other terminals use the text badge, as does `quantumide --ascii ~/workspace`. Theme colors use true color when the terminal advertises it, then 256 colors or basic ANSI colors.
+The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers. It opens Kitty in the Quantum repository. The original QuantumIDE logo appears in the header in a direct Kitty session, including workspaces with **ASCII glyphs** enabled. Other terminals use the text badge. Pass `--ascii` to use the text badge and ASCII glyphs for a launch. Theme colors use true color when the terminal advertises it, then 256 colors or basic ANSI colors.
 
 | Keys | Action |
 | --- | --- |
