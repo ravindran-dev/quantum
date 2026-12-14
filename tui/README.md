@@ -17,6 +17,7 @@ The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers.
 | Tab / Shift+Tab | Move focus between panels |
 | Alt+1…6 | Open a navigation item |
 | i / v / Escape | Insert / Visual / Normal mode |
+| Ctrl+Space / Alt+/ | Accept / cycle an inline completion in Insert mode |
 | h j k l or arrows | Move cursor |
 | Ctrl+S / Ctrl+W | Save / close current tab |
 | F3 / Shift+F3 | Next / previous tab |
@@ -45,6 +46,8 @@ The built-in editor uses absolute line numbers, a reserved gutter, cursor-line h
 New C++, Java, and Python source files start with a runnable “Hello, world!” program. Use a valid Java class name for the filename, for example `Greeter.java`. Headers and other file types start empty.
 
 In Insert mode, brackets, quotes, and backticks close automatically. Type the closer to move past it, or press Backspace inside an empty pair to remove both characters. Enter keeps the current indentation and adds four spaces inside blocks and bracket pairs.
+
+After two identifier characters, QuantumIDE suggests names from open buffers and common built-ins for C++, Python, Java, JavaScript, and Rust. Keep typing to refine or dismiss the suggestion, or press **Ctrl+Space** to accept it. Tab still indents in Insert mode.
 
 The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
 

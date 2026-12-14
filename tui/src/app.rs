@@ -1,5 +1,6 @@
 use crate::{
     ai::{Chat, Message, Proposal, Reply, Turn, PROMPTS},
+    completion::{self, Completion},
     editor::{Document, Position, SaveSnapshot, TAB_SIZE},
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
     text_input::TextInput,
@@ -299,6 +300,7 @@ pub struct App {
     pub(crate) pending_ai_edit: Option<Proposal>,
     pub exit: bool,
     pub hits: Hitboxes,
+    pub completion: Option<Completion>,
     input_drag: Option<Focus>,
     leader: Option<(Option<char>, Instant)>,
     pub neovim: Option<(PathBuf, Position)>,
@@ -373,6 +375,7 @@ impl App {
             pending_ai_edit: None,
             exit: false,
             hits: Hitboxes::default(),
+            completion: None,
             input_drag: None,
             leader: None,
             neovim: None,
@@ -1175,6 +1178,7 @@ impl App {
         }
     }
     pub fn paste(&mut self, text: &str) {
+        self.completion = None;
         let text = clean(text);
         if let Some(p) = self.overlay.as_mut() {
             if matches!(p.dialog, Dialog::AiReview(_)) {
@@ -1319,6 +1323,30 @@ impl App {
     }
 
     pub fn key(&mut self, k: KeyEvent) {
+        if self.focus == Focus::Editor && self.mode == Mode::Insert && self.overlay.is_none() {
+            match (k.code, k.modifiers) {
+                (K::Char(' '), M::CONTROL) => {
+                    if let Some(completion) = self.completion.take() {
+                        if let Some(doc) = self.doc_mut() {
+                            if let Some((_, suffix)) = completion.preview(doc) {
+                                doc.insert(suffix);
+                            }
+                        }
+                    }
+                    return;
+                }
+                (K::Char('/'), M::ALT) => {
+                    if let Some(completion) = &mut self.completion {
+                        completion.next();
+                    } else {
+                        self.completion = completion::suggest(&self.docs, self.current);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.completion = None;
         let control = k.modifiers.contains(M::CONTROL);
         let shift = k.modifiers.contains(M::SHIFT);
         if let Some(overlay) = &self.overlay {
@@ -1570,7 +1598,10 @@ impl App {
                 self.mode = Mode::Visual;
             }
             K::Char(_) if ctrl || k.modifiers.contains(M::ALT) => {}
-            K::Backspace if insert => d.backspace(),
+            K::Backspace if insert => {
+                d.backspace();
+                self.completion = completion::suggest(&self.docs, self.current);
+            }
             K::Delete if insert || selection => {
                 d.erase(false);
                 if !insert {
@@ -1582,7 +1613,12 @@ impl App {
                 let count = TAB_SIZE - d.column() % TAB_SIZE;
                 d.insert(&" ".repeat(count));
             }
-            K::Char(c) if insert && !ctrl && !c.is_control() => d.type_char(c),
+            K::Char(c) if insert && !ctrl && !c.is_control() => {
+                d.type_char(c);
+                if completion::identifier_char(c) {
+                    self.completion = completion::suggest(&self.docs, self.current);
+                }
+            }
             K::Char('i') if !ctrl => {
                 d.anchor = None;
                 self.mode = Mode::Insert;
@@ -1953,6 +1989,9 @@ impl App {
     pub fn mouse(&mut self, e: MouseEvent) {
         if !self.ws.state.mouse || self.overlay.is_some() {
             return;
+        }
+        if !matches!(e.kind, MouseEventKind::Moved) {
+            self.completion = None;
         }
         let has =
             |r: Rect| e.column >= r.x && e.column < r.right() && e.row >= r.y && e.row < r.bottom();

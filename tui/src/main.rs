@@ -1,6 +1,7 @@
 mod ai;
 mod app;
 mod boilerplate;
+mod completion;
 mod design;
 mod editor;
 mod jobs;

@@ -876,6 +876,109 @@ fn insert_mode_indents_pairs_and_aligns_closing_brackets() {
 }
 
 #[test]
+fn inline_completion_is_optional_and_inserts_only_the_selected_suffix() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    let header = temp.path().join("other.hpp");
+    fs::write(&file, "").unwrap();
+    fs::write(&header, "int computeSize();\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&header);
+    app.open(&file);
+    let mods = KeyModifiers::NONE;
+    key(&mut app, KeyCode::Char('i'), mods);
+    app.paste("int computeTotal() { return 1; }\n");
+    for ch in "comp".chars() {
+        key(&mut app, KeyCode::Char(ch), mods);
+    }
+
+    let preview = |app: &App| {
+        let doc = app.doc().unwrap();
+        app.completion
+            .as_ref()
+            .and_then(|c| c.preview(doc))
+            .map(|(name, _)| name.to_owned())
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let editor = app.hits.editor;
+    let row: String = (editor.x..editor.right())
+        .map(|col| terminal.backend().buffer()[(col, editor.y + 1)].symbol())
+        .collect();
+    assert!(row.contains("computeTotal"));
+    assert_eq!(preview(&app).as_deref(), Some("computeTotal"));
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+
+    key(&mut app, KeyCode::Char('/'), KeyModifiers::ALT);
+    assert_eq!(preview(&app).as_deref(), Some("computeSize"));
+    key(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+    assert_eq!(app.doc().unwrap().lines[1], "computeSize");
+    key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(app.doc().unwrap().lines[1], "comp");
+
+    key(&mut app, KeyCode::Char('/'), KeyModifiers::ALT);
+    key(&mut app, KeyCode::Tab, mods);
+    assert_eq!(app.doc().unwrap().lines[1], "comp    ");
+    assert!(app.completion.is_none());
+
+    app.paste("\ncall");
+    key(&mut app, KeyCode::Char('('), KeyModifiers::SHIFT);
+    for ch in "comp".chars() {
+        key(&mut app, KeyCode::Char(ch), mods);
+    }
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let close = app.hits.editor.x + app.hits.gutter + app.doc().unwrap().column() as u16;
+    assert_eq!(
+        terminal.backend().buffer()[(close, editor.y + 2)].symbol(),
+        ")"
+    );
+    key(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+    assert_eq!(app.doc().unwrap().lines[2], "call(computeTotal)");
+    assert_eq!(app.doc().unwrap().cursor.byte, "call(computeTotal".len());
+}
+
+#[test]
+fn completions_suggest_builtins_and_ignore_literals_and_comments() {
+    use crate::completion;
+    let temp = tempfile::tempdir().unwrap();
+    for (filename, source, expected) in [
+        ("main.cpp", "std::so", Some("sort")),
+        ("main.py", "pri", Some("print")),
+        ("Main.java", "System.out.pri", Some("print")),
+        ("app.js", "console.lo", Some("log")),
+        ("main.rs", "std::collect", Some("collections")),
+        ("main.cpp", "/*\nstd::so", None),
+        ("main.cpp", "// std::so", None),
+        ("main.cpp", "\"hello\";\nstd::so", Some("sort")),
+        ("main.py", "\"\"\"\npri", None),
+        ("main.py", "value = 'pri", None),
+        ("main.py", "# privateNote\npriva", None),
+        ("main.txt", "privateNote\npriva", None),
+    ] {
+        let path = temp.path().join(filename);
+        fs::write(&path, source).unwrap();
+        let mut doc = Document::open(path).unwrap();
+        doc.point(doc.lines.len() - 1, usize::MAX, false);
+        let docs = [doc];
+        let result = completion::suggest(&docs, 0);
+        assert_eq!(
+            result
+                .as_ref()
+                .and_then(|result| result.preview(&docs[0]))
+                .map(|(name, _)| name),
+            expected,
+            "{source}"
+        );
+    }
+
+    let path = temp.path().join("main.py");
+    fs::write(&path, "printing").unwrap();
+    let mut doc = Document::open(path).unwrap();
+    doc.point(0, 3, false);
+    assert!(completion::suggest(&[doc], 0).is_none());
+}
+
+#[test]
 fn search_waits_for_results_and_opens_the_first_matching_line() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.txt");

@@ -2,7 +2,7 @@ use crate::{
     ai::{standalone_edit_json, Reply, Turn},
     app::{App, Confirm, Dialog, Focus, Hitboxes, Mode, NAV},
     design::Design,
-    editor::{filename, glyph_width, Language, Position, TAB_SIZE},
+    editor::{cells, filename, glyph_width, Language, Position, TAB_SIZE},
     jobs::Phase,
     text_input::TextInput,
 };
@@ -547,11 +547,16 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     let gutter = (line_digits + 4) as u16;
     app.hits.editor = code;
     app.hits.gutter = gutter;
-    let doc = app.doc_mut().unwrap();
+    let doc = &mut app.docs[app.current];
     let width = code.width.saturating_sub(gutter) as usize;
     let height = code.height as usize;
     doc.ensure_visible(width, height);
     let selection = doc.selection();
+    let preview = app
+        .completion
+        .as_ref()
+        .filter(|_| insert_cursor)
+        .and_then(|suggestion| suggestion.preview(doc));
     if insert_cursor && width > 0 {
         if let Some(y) = doc.cursor.row.checked_sub(doc.top).filter(|y| *y < height) {
             let x = doc.column().saturating_sub(doc.left).min(width - 1) as u16;
@@ -617,6 +622,15 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
                 spans.push(Span::styled(symbol.to_owned(), st));
                 shown += w;
             }
+        }
+        if let Some((name, suffix)) = preview.filter(|_| is_line && cells(line) <= doc.left + width)
+        {
+            let hint = if doc.cursor.byte == line.len() {
+                suffix.to_owned()
+            } else {
+                format!("  {} {name}", d.glyph("→", ">"))
+            };
+            spans.push(line_box(clip(&hint, width - shown), d.muted));
         }
         if focus && !insert_cursor && is_line && doc.cursor.byte == line.len() && shown < width {
             spans.push(Span::styled(" ", Style::default().bg(d.blue)));
@@ -942,6 +956,18 @@ fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
                 clip(notice, if r.width >= 120 { 55 } else { 22 }),
                 if *error { d.error } else { d.secondary },
             ),
+        ]);
+    } else if app.focus == Focus::Editor
+        && app.mode == Mode::Insert
+        && app.overlay.is_none()
+        && app
+            .doc()
+            .and_then(|doc| app.completion.as_ref()?.preview(doc))
+            .is_some()
+    {
+        text.extend([
+            divider(d),
+            line_box("Ctrl+Space accept  Alt+/ next", d.muted),
         ]);
     } else if r.width >= 119 {
         text.extend([

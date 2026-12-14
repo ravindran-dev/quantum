@@ -476,7 +476,7 @@ fn ends_with_escape(text: &str) -> bool {
     text.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 != 0
 }
 
-fn can_open_quote(ch: char, before: &str, language: Language) -> bool {
+pub(crate) fn can_open_quote(ch: char, before: &str, language: Language) -> bool {
     ch != '\''
         || before.chars().next_back().is_none_or(|prev| {
             (language == Language::Python && "frbuFRBU".contains(prev))
