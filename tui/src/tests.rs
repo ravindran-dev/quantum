@@ -411,7 +411,7 @@ fn test_panel_edits_multiline_cases_and_reruns_only_failures() {
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     assert!(app.focus == Focus::Tests);
     assert!(!app.hits.case_panel.is_empty());
-    for (input, expected) in [("1\r\n3\r\n", "4\r\n"), ("2\n3\n", "9\n")] {
+    for (input, expected) in [("1\r\n3\r\n", "4\r\n"), ("2\n3\n0\n0\n0\n0\n0\n0\n", "9\n")] {
         key(&mut app, KeyCode::Char('n'), none);
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
         assert!(!app.hits.case_fields[2].is_empty());
@@ -439,16 +439,24 @@ fn test_panel_edits_multiline_cases_and_reruns_only_failures() {
     assert_eq!(app.cases.results[&1].verdict, Verdict::Passed);
     assert_eq!(app.cases.results[&2].verdict, Verdict::WrongAnswer);
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let input = app.hits.case_input;
+    let (detail, result) = app.hits.case_details[0];
+    assert!(detail == Detail::Result);
+    assert_eq!(input.y, result.y);
+    assert_eq!(input.right(), result.x);
+    assert_eq!(buffer[(input.x + 1, input.y + 1)].symbol(), "2");
+    let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
     assert!(screen.contains("First difference on line 1"));
+    key(&mut app, KeyCode::Char('2'), none);
+    key(&mut app, KeyCode::PageDown, none);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(app.cases.input_scroll > 0);
+    assert_eq!(app.cases.scroll, 0);
+    assert!(app.cases.detail == Detail::Result);
     key(&mut app, KeyCode::Char('4'), none);
     assert!(app.cases.detail == Detail::Actual);
+    assert!(!app.cases.input_focused);
     key(&mut app, KeyCode::Esc, none);
     assert!(app.focus == Focus::Editor);
     app.doc_mut().unwrap().replace_all("print(9)\n");

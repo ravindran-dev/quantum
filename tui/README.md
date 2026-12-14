@@ -57,7 +57,7 @@ Open **Test Cases** with **F10** and press **n** to add a named case. Tab throug
 
 Press **m** to move all cases from the displayed source to another runnable file in the workspace. Search for the destination, then press **Enter** to select it and **Enter** again to confirm. The cases are added to any existing cases at the destination, and the destination opens automatically.
 
-Press **a** to run all cases, **r** to run the selected case, or **f** to rerun failures after a fix. Each run uses the current editor buffer, compiles C++ or Java once, and runs up to four cases in parallel with separate working directories and a five-second timeout each. **F6** stops the suite. The Result tab shows the verdict and first mismatch. Tabs **2** through **5** show input, expected output, actual output, and diagnostics. **Esc** returns focus to the editor.
+Press **a** to run all cases, **r** to run the selected case, or **f** to rerun failures after a fix. Each run uses the current editor buffer, compiles C++ or Java once, and runs up to four cases in parallel with separate working directories and a five-second timeout each. **F6** stops the suite. The input is on the left and the verdict and first mismatch are on the right. Press **2** to scroll the input with **PgUp/PgDn**, or use **1**, **3**, **4**, and **5** to switch the right pane between the result, expected output, actual output, and diagnostics. **Esc** returns focus to the editor.
 
 The default comparison normalizes CRLF, ignores spaces and tabs at line ends, and allows one final newline. Internal spaces and blank lines still count. Press **Alt+M** while editing a case for exact comparison. Standard output exceeding 256 KiB receives an Output Limit verdict.
 

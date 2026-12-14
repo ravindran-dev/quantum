@@ -327,18 +327,16 @@ impl CaseEditor {
 pub enum Detail {
     #[default]
     Result,
-    Input,
     Expected,
     Actual,
     Errors,
 }
 impl Detail {
-    pub const TABS: [(Self, &'static str); 5] = [
-        (Self::Result, "1 Result"),
-        (Self::Input, "2 Input"),
-        (Self::Expected, "3 Expected"),
-        (Self::Actual, "4 Actual"),
-        (Self::Errors, "5 Errors"),
+    pub const TABS: [(Self, char, &'static str, &'static str); 4] = [
+        (Self::Result, '1', "Result", "Result"),
+        (Self::Expected, '3', "Expected", "Exp"),
+        (Self::Actual, '4', "Actual", "Out"),
+        (Self::Errors, '5', "Errors", "Err"),
     ];
 }
 
@@ -370,6 +368,8 @@ pub struct Panel {
     pub list_top: usize,
     pub detail: Detail,
     pub scroll: usize,
+    pub input_focused: bool,
+    pub input_scroll: usize,
     pub results: BTreeMap<u64, CaseResult>,
     pub pending: BTreeSet<u64>,
     pub build_log: String,
@@ -405,6 +405,21 @@ impl Panel {
     pub fn select(&mut self, row: usize) {
         self.selected = row.min(self.cases.len().saturating_sub(1));
         self.scroll = 0;
+        self.input_scroll = 0;
+    }
+
+    pub fn show_detail(&mut self, detail: Detail) {
+        self.detail = detail;
+        self.scroll = 0;
+        self.input_focused = false;
+    }
+
+    pub fn focused_scroll(&mut self) -> &mut usize {
+        if self.input_focused {
+            &mut self.input_scroll
+        } else {
+            &mut self.scroll
+        }
     }
 
     pub fn new_id(&self) -> u64 {
@@ -442,8 +457,7 @@ impl Panel {
         self.results.retain(|id, _| !self.pending.contains(id));
         self.build_error = false;
         self.build_log.clear();
-        self.detail = Detail::Result;
-        self.scroll = 0;
+        self.show_detail(Detail::Result);
         self.status = "Preparing";
         self.job = Some(jobs::run_suite(request, cases));
         Ok(())
@@ -483,8 +497,7 @@ impl Panel {
                             }
                             self.build_log.push_str(&error);
                             self.build_error = true;
-                            self.detail = Detail::Errors;
-                            self.scroll = 0;
+                            self.show_detail(Detail::Errors);
                             "Build failed"
                         }
                     };

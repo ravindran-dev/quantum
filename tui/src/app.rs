@@ -265,6 +265,7 @@ pub struct Hitboxes {
     pub ai_review: Rect,
     pub console_tabs: Rect,
     pub case_panel: Rect,
+    pub case_input: Rect,
     pub case_rows: Vec<(usize, Rect)>,
     pub case_actions: Vec<(CaseAction, Rect)>,
     pub case_details: Vec<(Detail, Rect)>,

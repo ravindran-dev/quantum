@@ -1031,8 +1031,12 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             case_buttons(f, editing, &edits, &mut app.hits, d);
         }
     }
-    let [list, info] = Layout::horizontal([
-        Constraint::Length((body.width / 4).clamp(17, 36)),
+    let list_width = (body.width / 5).clamp(12, 36);
+    let reading_width = body.width.saturating_sub(list_width);
+    let input_width = (reading_width / 5 * 2).min(reading_width.saturating_sub(29));
+    let [list, input, info] = Layout::horizontal([
+        Constraint::Length(list_width),
+        Constraint::Length(input_width),
         Constraint::Min(1),
     ])
     .areas(body);
@@ -1117,27 +1121,52 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         );
     }
 
+    app.hits.case_input = input;
+    let input_block = d.block(Borders::RIGHT, false);
+    let [input_title, stdin] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)])
+        .areas(input_block.inner(input));
+    f.render_widget(input_block, input);
+    let input_style = if case.input_focused {
+        d.active()
+    } else {
+        d.panel().bg(d.raised)
+    };
+    f.render_widget(Paragraph::new(" 2 Input").style(input_style), input_title);
+    if let Some(current) = case.cases.get(case.selected) {
+        case_text(
+            f,
+            r_inset(stdin, 1),
+            &current.input,
+            &mut case.input_scroll,
+            d.panel(),
+        );
+    }
+
     let [tabs, details] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(info);
     f.render_widget(Block::default().style(d.panel().bg(d.raised)), tabs);
-    let compact = ["1 Result", "2 In", "3 Exp", "4 Out", "5 Err"];
     let mut x = tabs.x;
-    for (i, &(detail, title)) in Detail::TABS.iter().enumerate() {
-        let label = if tabs.width >= 51 { title } else { compact[i] };
-        let rect = Rect::new(x, tabs.y, label.len() as u16 + 2, 1);
+    let expanded = tabs.width >= 42;
+    for (detail, key, full, short) in Detail::TABS {
+        let label = if expanded { full } else { short };
+        let prefix = if expanded { " " } else { "" };
+        let rect = Rect::new(x, tabs.y, (label.len() + prefix.len() + 3) as u16, 1);
         if rect.right() > tabs.right() {
             break;
         }
         app.hits.case_details.push((detail, rect));
         let style = if case.detail == detail {
-            d.active()
+            if case.input_focused {
+                d.panel().bg(d.selection)
+            } else {
+                d.active()
+            }
         } else {
-            d.panel()
+            d.panel().bg(d.raised)
         };
-        let key = &label[..1];
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                line_box(format!(" {key}"), d.secondary),
-                Span::raw(format!("{} ", &label[1..])),
+                line_box(format!("{prefix}{key} "), d.secondary),
+                Span::raw(format!("{label} ")),
             ]))
             .style(style),
             rect,
@@ -1172,7 +1201,6 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     }
     let text = match (case.detail, case.current(), result) {
         (Detail::Errors, _, _) if case.build_error => case.build_log.clone(),
-        (Detail::Input, Some(current), _) => current.input.clone(),
         (Detail::Expected, Some(current), _) => current.expected.clone(),
         (Detail::Actual, _, Some(result)) => result.stdout.clone(),
         (Detail::Errors, _, Some(result)) => {
@@ -1200,27 +1228,30 @@ fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         (_, Some(_), _) => "Press r to run this case. Press Enter to edit it.".into(),
         _ => "Press n to add input and expected output.".into(),
     };
+    let style = if case.detail == Detail::Errors {
+        d.panel().fg(d.error)
+    } else {
+        d.panel()
+    };
+    case_text(f, inner, &text, &mut case.scroll, style);
+}
+
+fn case_text(f: &mut Frame, area: Rect, text: &str, scroll: &mut usize, style: Style) {
     let text = if text.is_empty() {
         "<empty>".into()
     } else {
-        clean(&text)
+        clean(text)
     };
-    let lines = wrapped(&text, inner.width);
-    case.scroll = case
-        .scroll
-        .min(lines.len().saturating_sub(usize::from(inner.height)));
-    let color = if case.detail == Detail::Errors {
-        d.error
-    } else {
-        d.text
-    };
+    let lines = wrapped(&text, area.width);
+    let height = usize::from(area.height);
+    *scroll = (*scroll).min(lines.len().saturating_sub(height));
     let view: Vec<_> = lines
         .iter()
-        .skip(case.scroll)
-        .take(usize::from(inner.height))
-        .map(|line| Line::from(line_box(line, color)))
+        .skip(*scroll)
+        .take(height)
+        .map(|line| Line::raw(line.as_str()))
         .collect();
-    f.render_widget(Paragraph::new(view).style(d.panel()), inner);
+    f.render_widget(Paragraph::new(view).style(style), area);
 }
 
 fn case_buttons(

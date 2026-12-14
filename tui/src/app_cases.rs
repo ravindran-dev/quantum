@@ -283,24 +283,31 @@ impl App {
                 return;
             }
             K::PageUp => {
-                self.cases.scroll = self.cases.scroll.saturating_sub(6);
+                let scroll = self.cases.focused_scroll();
+                *scroll = scroll.saturating_sub(6);
                 return;
             }
             K::PageDown => {
-                self.cases.scroll = self.cases.scroll.saturating_add(6);
+                let scroll = self.cases.focused_scroll();
+                *scroll = scroll.saturating_add(6);
                 return;
             }
             K::Home => {
-                self.cases.scroll = 0;
+                *self.cases.focused_scroll() = 0;
                 return;
             }
             K::End => {
-                self.cases.scroll = usize::MAX;
+                *self.cases.focused_scroll() = usize::MAX;
                 return;
             }
-            K::Char(digit @ '1'..='5') => {
-                self.cases.detail = Detail::TABS[usize::from(digit as u8 - b'1')].0;
-                self.cases.scroll = 0;
+            K::Char('2') => {
+                self.cases.input_focused = true;
+                return;
+            }
+            K::Char(digit @ ('1' | '3'..='5')) => {
+                if let Some((detail, ..)) = Detail::TABS.iter().find(|(_, key, ..)| *key == digit) {
+                    self.cases.show_detail(*detail);
+                }
                 return;
             }
             K::Esc => {
@@ -566,13 +573,16 @@ impl App {
             } else if let Some((detail, _)) =
                 self.hits.case_details.iter().find(|(_, rect)| has(*rect))
             {
-                self.cases.detail = *detail;
-                self.cases.scroll = 0;
+                self.cases.show_detail(*detail);
+            } else {
+                self.cases.input_focused = has(self.hits.case_input);
             }
         } else if delta != 0 {
             if self.hits.case_rows.iter().any(|(_, rect)| has(*rect)) {
                 self.cases
                     .select(self.cases.selected.saturating_add_signed(delta));
+            } else if has(self.hits.case_input) {
+                self.cases.input_scroll = self.cases.input_scroll.saturating_add_signed(delta);
             } else {
                 self.cases.scroll = self.cases.scroll.saturating_add_signed(delta);
             }
