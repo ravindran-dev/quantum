@@ -1,9 +1,24 @@
 use std::path::Path;
 
-const CPP: &str = "#include <bits/stdc++.h>\n\nint main() {\n    std::cout << \"Hello, world!\\n\";\n    return 0;\n}\n";
+const CPP: &str = r#"#include <bits/stdc++.h>
+using namespace std;
 
-const PYTHON: &str =
-    "def main():\n    print(\"Hello, world!\")\n\n\nif __name__ == \"__main__\":\n    main()\n";
+int main() {
+    cout << "Hello, world!\n";
+    return 0;
+}
+"#;
+
+const PYTHON: &str = r#"import sys
+
+
+def main():
+    sys.stdout.write("Hello, world!\n")
+
+
+if __name__ == "__main__":
+    main()
+"#;
 
 pub fn for_file(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -16,7 +31,14 @@ pub fn for_file(path: &Path) -> Option<String> {
                 return None;
             }
             Some(format!(
-                "public class {class} {{\n    public static void main(String[] args) {{\n        System.out.println(\"Hello, world!\");\n    }}\n}}\n"
+                r#"import java.util.*;
+
+public class {class} {{
+    public static void main(String[] args) {{
+        System.out.println("Hello, world!");
+    }}
+}}
+"#
             ))
         }
         _ => None,

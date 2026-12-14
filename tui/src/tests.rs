@@ -999,9 +999,24 @@ fn new_source_files_open_with_runnable_boilerplate() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = App::new(Workspace::new(temp.path().to_owned()).unwrap());
     let examples = [
-        ("main.cpp", "#include <bits/stdc++.h>", "g++", "--version"),
-        ("Greeter.java", "public class Greeter", "javac", "-version"),
-        ("main.py", "def main():", "python3", "--version"),
+        (
+            "main.cpp",
+            "#include <bits/stdc++.h>\nusing namespace std;\n",
+            "g++",
+            "--version",
+        ),
+        (
+            "Greeter.java",
+            "import java.util.*;\n\npublic class Greeter",
+            "javac",
+            "-version",
+        ),
+        (
+            "main.py",
+            "import sys\n\n\ndef main():",
+            "python3",
+            "--version",
+        ),
     ];
     for (filename, expected, tool, version_flag) in examples {
         key(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
