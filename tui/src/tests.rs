@@ -2,6 +2,7 @@ use crate::{
     app::{App, Focus, Mode},
     editor::{Document, Language},
     jobs::{self, RunRequest, Update},
+    test_cases::{CaseStore, Detail, TestCase, Verdict},
     ui,
     workspace::Workspace,
 };
@@ -14,6 +15,268 @@ use std::{
 
 fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     app.key(KeyEvent::new(code, mods));
+}
+
+fn sample_case(id: u64, input: &str, expected: &str) -> TestCase {
+    TestCase {
+        id,
+        name: format!("Sample {id}"),
+        input: input.into(),
+        expected: expected.into(),
+        exact: false,
+    }
+}
+
+#[test]
+fn case_comparison_preserves_significant_whitespace_and_supports_exact_mode() {
+    let mut case = sample_case(1, "", "1 2 \r\n  3\t\n");
+    assert!(case.compare(b"1 2\n  3").is_none());
+    let mismatch = case.compare(b"1 2\n 3").unwrap();
+    assert_eq!(mismatch.line, 2);
+    assert_eq!(mismatch.expected, "\"  3\"");
+    assert_eq!(mismatch.actual, "\" 3\"");
+    assert_eq!(case.compare(b"1 2\n  3\n\n").unwrap().line, 3);
+    case.exact = true;
+    assert_eq!(case.compare(b"1 2\n  3").unwrap().line, 1);
+    assert!(case.compare(case.expected.as_bytes()).is_none());
+    assert!(sample_case(2, "", "").compare(b"").is_none());
+    assert!(sample_case(2, "", "\u{fffd}").compare(b"\xff").is_some());
+}
+
+#[test]
+fn test_cases_persist_by_source_and_reject_a_stale_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("cases.json"));
+    let old = temp.path().join("src");
+    let new = temp.path().join("moved");
+    let source = old.join("main.cpp");
+    let original = vec![sample_case(1, "a\nb\n", "c\n")];
+    store.save(&source, &[], original.clone()).unwrap();
+    assert!(store
+        .save(&source, &[], vec![sample_case(2, "", "different")])
+        .is_err());
+    store.rename(&old, &new).unwrap();
+    assert_eq!(store.load(&new.join("main.cpp")).unwrap(), original);
+    assert!(store.load(&source).unwrap().is_empty());
+}
+
+fn suite_results(
+    job: jobs::Job<jobs::SuiteUpdate>,
+) -> (
+    usize,
+    String,
+    Vec<crate::test_cases::CaseResult>,
+    jobs::SuiteFinish,
+) {
+    let mut compiles = 0;
+    let mut log = String::new();
+    let mut results = vec![];
+    loop {
+        match job.rx.recv_timeout(Duration::from_secs(12)).unwrap() {
+            jobs::SuiteUpdate::Compiling => compiles += 1,
+            jobs::SuiteUpdate::BuildLog(text) => log.push_str(&text),
+            jobs::SuiteUpdate::Running => {}
+            jobs::SuiteUpdate::Case(result) => results.push(result),
+            jobs::SuiteUpdate::Finished(finish) => return (compiles, log, results, finish),
+        }
+    }
+}
+
+#[test]
+fn cpp_suite_compiles_one_snapshot_and_does_not_start_cases_on_build_failure() {
+    if !std::process::Command::new("g++")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("main.cpp");
+    fs::write(&source, "#error old disk copy").unwrap();
+    let request = RunRequest {
+        workspace: temp.path().into(),
+        path: source,
+        language: Language::Cpp,
+        input: String::new(),
+        code: "#include <iostream>\nint main(){ int n; std::cin >> n; std::cout << n * 2; }".into(),
+    };
+    let cases = vec![sample_case(1, "2\n", "4\n"), sample_case(2, "3\n", "9\n")];
+    let (compiles, _, mut results, finished) =
+        suite_results(jobs::run_suite(request.clone(), cases.clone()));
+    assert_eq!(compiles, 1);
+    assert!(matches!(finished, jobs::SuiteFinish::Completed));
+    results.sort_by_key(|result| result.id);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].verdict, Verdict::Passed);
+    assert_eq!(results[1].verdict, Verdict::WrongAnswer);
+    assert_eq!(results[1].stdout, "6");
+    assert_eq!(results[1].mismatch.as_ref().unwrap().line, 1);
+
+    let (compiles, log, results, finished) = suite_results(jobs::run_suite(
+        RunRequest {
+            code: "#error SUITE_COMPILER_DIAGNOSTIC\n".into(),
+            ..request
+        },
+        cases,
+    ));
+    assert_eq!(compiles, 1);
+    assert!(matches!(finished, jobs::SuiteFinish::BuildFailed(_)));
+    assert!(results.is_empty());
+    assert!(log.contains("SUITE_COMPILER_DIAGNOSTIC"));
+}
+
+#[test]
+fn suite_runs_in_parallel_with_separate_directories_and_checks_timeouts() {
+    if !std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("main.py");
+    let request = RunRequest {
+        workspace: temp.path().into(),
+        path: source,
+        language: Language::Python,
+        input: String::new(),
+        code: r#"from pathlib import Path
+import sys
+import time
+case = input()
+if case == 'timeout':
+    time.sleep(10)
+if case == 'runtime':
+    print('stop here', file=sys.stderr)
+    sys.exit(3)
+with open('case-local', 'x') as f:
+    f.write(case)
+common = Path(__file__).parent
+(common / case).touch()
+while not all((common / name).exists() for name in ['left', 'right']):
+    time.sleep(.01)
+print(Path('case-local').read_text())
+"#
+        .into(),
+    };
+    let cases = vec![
+        sample_case(1, "left\n", "left\n"),
+        sample_case(2, "right\n", "right\n"),
+        sample_case(3, "timeout\n", ""),
+        sample_case(4, "runtime\n", ""),
+    ];
+    let (compiles, _, mut results, finish) = suite_results(jobs::run_suite_with(
+        request.clone(),
+        cases,
+        2,
+        Duration::from_secs(2),
+    ));
+    assert!(matches!(finish, jobs::SuiteFinish::Completed));
+    assert_eq!(compiles, 0);
+    results.sort_by_key(|result| result.id);
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.verdict)
+            .collect::<Vec<_>>(),
+        [
+            Verdict::Passed,
+            Verdict::Passed,
+            Verdict::TimedOut,
+            Verdict::RuntimeError
+        ]
+    );
+    assert!(results[3].stderr.contains("stop here"));
+    assert!(!temp.path().join("case-local").exists());
+
+    let job = jobs::run_suite_with(
+        request,
+        vec![sample_case(1, "timeout\n", "")],
+        1,
+        Duration::from_secs(30),
+    );
+    assert!(matches!(
+        job.rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        jobs::SuiteUpdate::Running
+    ));
+    job.stop();
+    assert!(matches!(suite_results(job).3, jobs::SuiteFinish::Stopped));
+}
+
+#[test]
+fn test_panel_edits_multiline_cases_and_reruns_only_failures() {
+    if !std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("main.py");
+    fs::write(&path, "print(sum(int(value) for value in open(0)))\n").unwrap();
+    let mut workspace = Workspace::new(temp.path().into()).unwrap();
+    workspace.cases = CaseStore::new(temp.path().join("local-cases.json"));
+    let mut app = App::new(workspace);
+    app.open(&path);
+    let none = KeyModifiers::NONE;
+    key(&mut app, KeyCode::F(10), none);
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(app.focus == Focus::Tests);
+    assert!(!app.hits.case_panel.is_empty());
+    for (input, expected) in [("1\r\n3\r\n", "4\r\n"), ("2\n3\n", "9\n")] {
+        key(&mut app, KeyCode::Char('n'), none);
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        assert!(!app.hits.case_fields[2].is_empty());
+        key(&mut app, KeyCode::Tab, none);
+        app.paste(input);
+        key(&mut app, KeyCode::Tab, none);
+        app.paste(expected);
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    }
+    let saved = app.ws.cases.load(&path).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].input, "1\r\n3\r\n");
+    assert_eq!(saved[0].expected, "4\r\n");
+    key(&mut app, KeyCode::Char('a'), none);
+    assert!(app.cases.running());
+    let wait = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.cases.running() {
+            assert!(Instant::now() < deadline, "test suite did not finish");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut app);
+    assert_eq!(app.cases.results[&1].verdict, Verdict::Passed);
+    assert_eq!(app.cases.results[&2].verdict, Verdict::WrongAnswer);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("First difference on line 1"));
+    key(&mut app, KeyCode::Char('4'), none);
+    assert!(app.cases.detail == Detail::Actual);
+    key(&mut app, KeyCode::Esc, none);
+    assert!(app.focus == Focus::Editor);
+    app.doc_mut().unwrap().replace_all("print(9)\n");
+    key(&mut app, KeyCode::F(10), none);
+    key(&mut app, KeyCode::Char('f'), none);
+    assert_eq!(
+        app.cases.pending.iter().copied().collect::<Vec<_>>(),
+        vec![2]
+    );
+    wait(&mut app);
+    assert_eq!(app.cases.results[&1].stdout, "4\n");
+    assert_eq!(app.cases.results[&2].verdict, Verdict::Passed);
 }
 
 #[test]

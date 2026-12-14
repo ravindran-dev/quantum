@@ -1,9 +1,10 @@
 use crate::{
     ai::{standalone_edit_json, Reply, Turn},
-    app::{App, Confirm, Dialog, Focus, Hitboxes, Mode, NAV},
+    app::{clean, App, Confirm, Dialog, Focus, Hitboxes, Mode, NAV},
     design::Design,
     editor::{cells, filename, glyph_width, Language, Position, TAB_SIZE},
     jobs::Phase,
+    test_cases::{CaseAction, Detail, RunMode, Verdict},
     text_input::TextInput,
 };
 use ratatui::{
@@ -78,7 +79,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let show_console = app.console.open
         && (failed || compact || matches!(app.focus, Focus::Input | Focus::Output))
         && (failed || app.focus != Focus::Ai || all.height >= 25);
-    let console_height = if show_console && failed && app.console.errors {
+    let console_height = if app.cases.open {
+        (all.height / 2).clamp(9, 20)
+    } else if show_console && failed && app.console.errors {
         (all.height / 3).clamp(8, 14)
     } else if show_console {
         (all.height / 4).clamp(6, 12)
@@ -107,7 +110,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     } else {
         editor(f, editor_area, app, &d);
     }
-    if console_height > 0 {
+    if app.cases.open {
+        test_cases(f, console_area, app, &d);
+    } else if console_height > 0 {
         console(f, console_area, app, &d);
     }
     if matches!(
@@ -117,6 +122,8 @@ pub fn render(f: &mut Frame, app: &mut App) {
         ai_review(f, all, app, &d);
     } else if app.overlay.is_some() {
         overlay(f, all, app, &d);
+    } else if app.cases.editor.is_some() {
+        test_case_editor(f, all, app, &d);
     }
 }
 fn line_box<'a>(text: impl Into<String>, color: Color) -> Span<'a> {
@@ -886,6 +893,283 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         );
     }
 }
+fn test_cases(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
+    let [heading, actions, runs, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(r);
+    app.hits.case_panel = r;
+    let case = &mut app.cases;
+    let path = case.path.as_deref().map(filename).unwrap_or_default();
+    let passed = case
+        .results
+        .values()
+        .filter(|result| result.verdict == Verdict::Passed)
+        .count();
+    let summary = format!("  {passed}/{} passed", case.cases.len());
+    let remaining = heading.width as usize;
+    let path_width = remaining.saturating_sub(14 + summary.len() + case.status.len());
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Test Cases ", d.active()),
+            line_box(summary, d.text),
+            line_box(
+                format!("  {}", case.status),
+                if case.build_error { d.error } else { d.muted },
+            ),
+            line_box(format!("  {}", clip(&path, path_width)), d.secondary),
+        ]))
+        .style(d.panel()),
+        heading,
+    );
+    for (row, items) in [
+        (
+            actions,
+            [
+                (" n New ", CaseAction::New),
+                (" e Edit ", CaseAction::Edit),
+                (" d Duplicate ", CaseAction::Duplicate),
+                (" x Remove ", CaseAction::Delete),
+            ]
+            .as_slice(),
+        ),
+        (
+            runs,
+            [
+                (" a Run All ", CaseAction::Run(RunMode::All)),
+                (" r Run Case ", CaseAction::Run(RunMode::Selected)),
+                (" f Rerun Failed ", CaseAction::Run(RunMode::Failed)),
+            ]
+            .as_slice(),
+        ),
+    ] {
+        f.render_widget(Block::default().style(d.panel()), row);
+        let mut x = row.x;
+        for &(label, action) in items {
+            let width = label.len() as u16;
+            let button = Rect::new(x, row.y, width, 1);
+            if button.right() > row.right() {
+                break;
+            }
+            app.hits.case_actions.push((action, button));
+            f.render_widget(Paragraph::new(label).style(d.panel().fg(d.blue)), button);
+            x += width + 1;
+        }
+        if row == runs && case.running() && row.right().saturating_sub(x) >= 9 {
+            f.render_widget(
+                Paragraph::new("F6 Stop").style(d.panel().fg(d.warning)),
+                Rect::new(x, row.y, 8, 1),
+            );
+        }
+    }
+    let [list, info] = Layout::horizontal([
+        Constraint::Length((body.width / 3).clamp(17, 33)),
+        Constraint::Min(1),
+    ])
+    .areas(body);
+    let list_block = d
+        .block(Borders::ALL, app.focus == Focus::Tests)
+        .title(" Cases ");
+    let list_inner = list_block.inner(list);
+    f.render_widget(list_block, list);
+    let visible = usize::from(list_inner.height.max(1));
+    case.list_top = case
+        .list_top
+        .min(case.selected)
+        .max((case.selected + 1).saturating_sub(visible))
+        .min(case.cases.len().saturating_sub(visible));
+    if case.cases.is_empty() {
+        f.render_widget(
+            Paragraph::new("n to add a case").style(d.panel().fg(d.secondary)),
+            list_inner,
+        );
+    }
+    for (index, row_case) in case
+        .cases
+        .iter()
+        .enumerate()
+        .skip(case.list_top)
+        .take(usize::from(list_inner.height))
+    {
+        let row = Rect::new(
+            list_inner.x,
+            list_inner.y + (index - case.list_top) as u16,
+            list_inner.width,
+            1,
+        );
+        app.hits.case_rows.push((index, row));
+        let result = case.results.get(&row_case.id);
+        let (mark, color) = if case.pending.contains(&row_case.id) {
+            ("~", d.warning)
+        } else {
+            match result.map(|result| result.verdict) {
+                Some(Verdict::Passed) => (d.glyph("✓", "+"), d.blue),
+                Some(Verdict::Stopped) => ("-", d.warning),
+                Some(_) => ("!", d.error),
+                None => (d.glyph("·", "."), d.muted),
+            }
+        };
+        let name = clip(&row_case.name, usize::from(row.width.saturating_sub(3)));
+        let style = if index == case.selected {
+            d.active()
+        } else {
+            d.panel()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                line_box(format!(" {mark} "), color),
+                Span::raw(name),
+            ]))
+            .style(style),
+            row,
+        );
+    }
+
+    let [tabs, details] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(info);
+    f.render_widget(Block::default().style(d.panel()), tabs);
+    let compact = ["1 Diff", "2 In", "3 Exp", "4 Out", "5 Err"];
+    let mut x = tabs.x;
+    for (i, &(detail, title)) in Detail::TABS.iter().enumerate() {
+        let label = if tabs.width >= 51 { title } else { compact[i] };
+        let rect = Rect::new(x, tabs.y, label.len() as u16 + 2, 1);
+        if rect.right() > tabs.right() {
+            break;
+        }
+        app.hits.case_details.push((detail, rect));
+        let style = if case.detail == detail {
+            d.active()
+        } else {
+            d.panel()
+        };
+        f.render_widget(Paragraph::new(format!(" {label} ")).style(style), rect);
+        x = rect.right();
+    }
+    let result = case
+        .current()
+        .and_then(|current| case.results.get(&current.id));
+    let title =
+        result.map(|result| format!(" {} · {} ms ", result.verdict.label(), result.elapsed_ms));
+    let block = d
+        .block(Borders::ALL, false)
+        .title(title.as_deref().unwrap_or(" Details "));
+    let inner = block.inner(details);
+    f.render_widget(block, details);
+    let text = match (case.detail, case.current(), result) {
+        (Detail::Errors, _, _) if case.build_error => case.build_log.clone(),
+        (Detail::Input, Some(current), _) => current.input.clone(),
+        (Detail::Expected, Some(current), _) => current.expected.clone(),
+        (Detail::Actual, _, Some(result)) => result.stdout.clone(),
+        (Detail::Errors, _, Some(result)) => {
+            if result.stderr.is_empty() {
+                "No stderr".into()
+            } else {
+                result.stderr.clone()
+            }
+        }
+        (Detail::Errors, _, _) if !case.build_log.is_empty() => case.build_log.clone(),
+        (Detail::Result, _, Some(result)) => match &result.mismatch {
+            Some(diff) => format!(
+                "First difference on line {}\nExpected  {}\nActual    {}",
+                diff.line, diff.expected, diff.actual
+            ),
+            None if result.verdict == Verdict::Passed => {
+                format!("Output matches.\n{}", result.stdout)
+            }
+            None if result.detail.is_empty() => result.verdict.label().into(),
+            None => result.detail.clone(),
+        },
+        (_, Some(current), _) if case.pending.contains(&current.id) => {
+            "Waiting for this case to finish".into()
+        }
+        (_, Some(_), _) => "Run this case to see its output".into(),
+        _ => "Add a case with input and expected output".into(),
+    };
+    let text = if text.is_empty() {
+        "<empty>".into()
+    } else {
+        clean(&text)
+    };
+    let lines = wrapped(&text, inner.width);
+    case.scroll = case
+        .scroll
+        .min(lines.len().saturating_sub(usize::from(inner.height)));
+    let color = if case.detail == Detail::Errors {
+        d.error
+    } else {
+        d.text
+    };
+    let view: Vec<_> = lines
+        .iter()
+        .skip(case.scroll)
+        .take(usize::from(inner.height))
+        .map(|line| Line::from(line_box(line, color)))
+        .collect();
+    f.render_widget(Paragraph::new(view).style(d.panel()), inner);
+}
+
+fn test_case_editor(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
+    let width = area.width.saturating_sub(4).min(102);
+    let height = area.height.saturating_sub(2).min(29);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = d.block(Borders::ALL, true).title(" Edit Test Case ");
+    let inside = block.inner(rect);
+    f.render_widget(block, rect);
+    let [name, input, expected, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Length(2),
+    ])
+    .areas(inside);
+    let draft = app.cases.editor.as_mut().unwrap();
+    for (i, (area, title)) in [
+        (name, " Name "),
+        (input, " Input (STDIN) "),
+        (expected, " Expected Output "),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let field = d.block(Borders::ALL, draft.active == i).title(title);
+        let inner = field.inner(area);
+        f.render_widget(field, area);
+        app.hits.case_fields[i] = inner;
+        text_input(
+            f,
+            inner,
+            &mut draft.fields[i],
+            d,
+            draft.active == i,
+            if i == 0 {
+                "Case name"
+            } else {
+                "Paste or type here"
+            },
+        );
+    }
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(if draft.exact {
+                "Match mode  Exact"
+            } else {
+                "Match mode  Ignore trailing space and final newline"
+            }),
+            Line::from("Ctrl+S Save  Tab Next  Alt+M Match  Esc Cancel"),
+        ])
+        .style(d.panel().fg(d.secondary)),
+        footer,
+    );
+}
+
 fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
     let mode = match app.mode {
         Mode::Normal => " NORMAL ",
@@ -1398,6 +1682,15 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
                     format!("Close {name} and discard unsaved changes?")
                 }
                 Confirm::Delete(path) => format!("Permanently delete {}?", app.ws.path_label(path)),
+                Confirm::DeleteCase(id) => {
+                    let name = app
+                        .cases
+                        .cases
+                        .iter()
+                        .find(|case| case.id == *id)
+                        .map_or("this test case", |case| case.name.as_str());
+                    format!("Remove {name}?")
+                }
                 Confirm::Restore(path, _) => format!(
                     "Load the previous version of {} into the editor?",
                     app.ws.path_label(path)

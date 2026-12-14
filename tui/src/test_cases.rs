@@ -1,0 +1,429 @@
+use crate::{
+    editor::atomic_write,
+    jobs::{self, Job, RunRequest, SuiteFinish, SuiteUpdate},
+    text_input::TextInput,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+};
+
+pub const MAX_CASES: usize = 64;
+const FIELD_LIMIT: usize = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCase {
+    pub id: u64,
+    pub name: String,
+    pub input: String,
+    pub expected: String,
+    pub exact: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Passed,
+    WrongAnswer,
+    RuntimeError,
+    TimedOut,
+    OutputLimit,
+    Stopped,
+}
+
+impl Verdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "Passed",
+            Self::WrongAnswer => "Wrong Answer",
+            Self::RuntimeError => "Runtime Error",
+            Self::TimedOut => "Timed Out",
+            Self::OutputLimit => "Output Limit",
+            Self::Stopped => "Stopped",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub line: usize,
+    pub expected: String,
+    pub actual: String,
+}
+
+pub struct CaseResult {
+    pub id: u64,
+    pub verdict: Verdict,
+    pub detail: String,
+    pub mismatch: Option<Mismatch>,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u64,
+}
+
+impl TestCase {
+    pub fn compare(&self, output: &[u8]) -> Option<Mismatch> {
+        let expected = self.expected.as_bytes();
+        if self.exact && expected == output {
+            return None;
+        }
+        let expected = (!self.exact).then(|| normalize(expected));
+        let actual = (!self.exact).then(|| normalize(output));
+        let expected = expected.as_deref().unwrap_or(self.expected.as_bytes());
+        let actual = actual.as_deref().unwrap_or(output);
+        let mut actual_lines = actual.split(|&byte| byte == b'\n');
+        let mut expected_lines = expected.split(|&byte| byte == b'\n');
+        for line in 1.. {
+            let expected = expected_lines.next();
+            let actual = actual_lines.next();
+            if expected != actual {
+                return Some(Mismatch {
+                    line,
+                    expected: show_line(expected),
+                    actual: show_line(actual),
+                });
+            }
+            if expected.is_none() {
+                break;
+            }
+        }
+        None
+    }
+}
+
+fn normalize(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(bytes.len());
+    for part in bytes.split_inclusive(|&b| b == b'\n') {
+        let has_newline = part.ends_with(b"\n");
+        let line = if has_newline {
+            part.strip_suffix(b"\r\n")
+                .unwrap_or(&part[..part.len() - 1])
+        } else {
+            part
+        };
+        let end = line
+            .iter()
+            .rposition(|b| !matches!(b, b' ' | b'\t'))
+            .map_or(0, |i| i + 1);
+        result.extend_from_slice(&line[..end]);
+        if has_newline {
+            result.push(b'\n');
+        }
+    }
+    if result.ends_with(b"\n") {
+        result.pop();
+    }
+    result
+}
+
+fn show_line(line: Option<&[u8]>) -> String {
+    let Some(line) = line else {
+        return "<end of output>".into();
+    };
+    // Quotes and escaped control bytes make empty lines and whitespace visible.
+    match std::str::from_utf8(line) {
+        Ok(text) => format!("{text:?}"),
+        Err(_) => format!("b\"{}\"", line.escape_ascii()),
+    }
+}
+
+type Suites = BTreeMap<PathBuf, Vec<TestCase>>;
+
+pub struct CaseStore(PathBuf);
+
+impl CaseStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn read(&self) -> io::Result<Suites> {
+        match fs::read(&self.0) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Suites::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn load(&self, path: &Path) -> io::Result<Vec<TestCase>> {
+        Ok(self.read()?.remove(path).unwrap_or_default())
+    }
+
+    fn write(&self, update: impl FnOnce(&mut Suites) -> io::Result<bool>) -> io::Result<()> {
+        fs::create_dir_all(self.0.parent().unwrap())?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.0.with_extension("lock"))?;
+        // Hold the advisory lock across read, conflict check, and atomic replace.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            return Err(io::Error::other(
+                "Another QuantumIDE session is saving test cases. Try again.",
+            ));
+        }
+        let mut suites = self.read()?;
+        if update(&mut suites)? {
+            atomic_write(&self.0, &serde_json::to_vec(&suites)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, path: &Path, previous: &[TestCase], cases: Vec<TestCase>) -> io::Result<()> {
+        self.write(|suites| {
+            if suites.get(path).map(Vec::as_slice).unwrap_or_default() != previous {
+                return Err(io::Error::other(
+                    "Test cases changed in another window. Reopen the panel to reload them.",
+                ));
+            }
+            if cases.is_empty() {
+                suites.remove(path);
+            } else {
+                suites.insert(path.to_owned(), cases);
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if !self.0.exists() {
+            return Ok(());
+        }
+        self.write(|suites| {
+            let moves: Vec<_> = suites
+                .keys()
+                .filter_map(|path| {
+                    let tail = path.strip_prefix(from).ok()?;
+                    let target = if tail.as_os_str().is_empty() {
+                        to.to_owned()
+                    } else {
+                        to.join(tail)
+                    };
+                    Some((path.clone(), target))
+                })
+                .collect();
+            if moves.iter().any(|(_, target)| suites.contains_key(target)) {
+                return Err(io::Error::other(
+                    "Existing test cases at the destination prevented moving the old cases",
+                ));
+            }
+            let changed = !moves.is_empty();
+            for (old, new) in moves {
+                let cases = suites.remove(&old).unwrap();
+                suites.insert(new, cases);
+            }
+            Ok(changed)
+        })
+    }
+}
+
+pub struct CaseEditor {
+    pub id: u64,
+    pub fields: [TextInput; 3],
+    pub active: usize,
+    pub exact: bool,
+}
+
+impl CaseEditor {
+    pub fn new(id: u64, name: &str, input: &str, expected: &str, exact: bool) -> Self {
+        let fields = [name, input, expected].map(|text| {
+            let mut field = TextInput::with_limit(FIELD_LIMIT);
+            field.insert(text);
+            field
+        });
+        Self {
+            id,
+            fields,
+            active: 0,
+            exact,
+        }
+    }
+
+    pub fn to_case(&self) -> TestCase {
+        let [name, input, expected] = &self.fields;
+        let name = name.text().trim();
+        TestCase {
+            id: self.id,
+            name: if name.is_empty() {
+                format!("Case {}", self.id)
+            } else {
+                name.to_owned()
+            },
+            input: input.text().to_owned(),
+            expected: expected.text().to_owned(),
+            exact: self.exact,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    #[default]
+    Result,
+    Input,
+    Expected,
+    Actual,
+    Errors,
+}
+impl Detail {
+    pub const TABS: [(Self, &'static str); 5] = [
+        (Self::Result, "1 Result"),
+        (Self::Input, "2 Input"),
+        (Self::Expected, "3 Expected"),
+        (Self::Actual, "4 Actual"),
+        (Self::Errors, "5 Errors"),
+    ];
+}
+
+#[derive(Clone, Copy)]
+pub enum RunMode {
+    All,
+    Selected,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+pub enum CaseAction {
+    New,
+    Edit,
+    Duplicate,
+    Delete,
+    Run(RunMode),
+}
+
+#[derive(Default)]
+pub struct Panel {
+    pub open: bool,
+    pub path: Option<PathBuf>,
+    pub cases: Vec<TestCase>,
+    pub editor: Option<CaseEditor>,
+    pub selected: usize,
+    pub list_top: usize,
+    pub detail: Detail,
+    pub scroll: usize,
+    pub results: BTreeMap<u64, CaseResult>,
+    pub pending: BTreeSet<u64>,
+    pub build_log: String,
+    pub build_error: bool,
+    pub status: &'static str,
+    failed: BTreeSet<u64>,
+    job: Option<Job<SuiteUpdate>>,
+}
+
+impl Panel {
+    pub fn switch(&mut self, path: PathBuf, cases: Vec<TestCase>) {
+        *self = Self {
+            open: self.open,
+            path: Some(path),
+            cases,
+            ..Self::default()
+        };
+    }
+
+    pub fn current(&self) -> Option<&TestCase> {
+        self.cases.get(self.selected)
+    }
+    pub fn running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn stop(&self) {
+        if let Some(job) = &self.job {
+            job.stop();
+        }
+    }
+
+    pub fn select(&mut self, row: usize) {
+        self.selected = row.min(self.cases.len().saturating_sub(1));
+        self.scroll = 0;
+    }
+
+    pub fn new_id(&self) -> u64 {
+        (1..)
+            .find(|id| !self.cases.iter().any(|case| case.id == *id))
+            .unwrap()
+    }
+
+    pub fn changed(&mut self, id: u64, removed: bool) {
+        self.results.remove(&id);
+        if removed {
+            self.failed.remove(&id);
+        }
+        self.scroll = 0;
+    }
+
+    pub fn run(&mut self, request: RunRequest, mode: RunMode) -> Result<(), &'static str> {
+        let cases: Vec<_> = match mode {
+            RunMode::All => self.cases.clone(),
+            RunMode::Selected => self.current().cloned().into_iter().collect(),
+            RunMode::Failed => self
+                .cases
+                .iter()
+                .filter(|case| self.failed.contains(&case.id))
+                .cloned()
+                .collect(),
+        };
+        if cases.is_empty() {
+            return Err(match mode {
+                RunMode::Failed => "No failed cases to rerun",
+                _ => "Add a test case first",
+            });
+        }
+        self.pending = cases.iter().map(|case| case.id).collect();
+        self.results.retain(|id, _| !self.pending.contains(id));
+        self.build_error = false;
+        self.build_log.clear();
+        self.detail = Detail::Result;
+        self.scroll = 0;
+        self.status = "Preparing";
+        self.job = Some(jobs::run_suite(request, cases));
+        Ok(())
+    }
+
+    pub fn tick(&mut self) {
+        let updates: Vec<_> = self
+            .job
+            .as_ref()
+            .map(|job| job.rx.try_iter().take(16).collect())
+            .unwrap_or_default();
+        for update in updates {
+            match update {
+                SuiteUpdate::Compiling => self.status = "Compiling",
+                SuiteUpdate::BuildLog(log) => self.build_log = log,
+                SuiteUpdate::Running => self.status = "Running",
+                SuiteUpdate::Case(result) => {
+                    self.pending.remove(&result.id);
+                    match result.verdict {
+                        Verdict::Passed => {
+                            self.failed.remove(&result.id);
+                        }
+                        Verdict::Stopped => {}
+                        _ => {
+                            self.failed.insert(result.id);
+                        }
+                    }
+                    self.results.insert(result.id, result);
+                }
+                SuiteUpdate::Finished(finish) => {
+                    self.status = match finish {
+                        SuiteFinish::Completed => "Finished",
+                        SuiteFinish::Stopped => "Stopped",
+                        SuiteFinish::BuildFailed(error) => {
+                            if !self.build_log.is_empty() && !self.build_log.ends_with('\n') {
+                                self.build_log.push('\n');
+                            }
+                            self.build_log.push_str(&error);
+                            self.build_error = true;
+                            self.detail = Detail::Errors;
+                            self.scroll = 0;
+                            "Build failed"
+                        }
+                    };
+                    self.pending.clear();
+                    self.job = None;
+                }
+            }
+        }
+    }
+}

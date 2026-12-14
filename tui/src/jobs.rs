@@ -1,4 +1,7 @@
-use crate::editor::Language;
+use crate::{
+    editor::Language,
+    test_cases::{CaseResult, TestCase, Verdict},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -10,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc,
     },
@@ -41,17 +44,17 @@ pub struct Outcome {
     pub elapsed_ms: u64,
     pub message: String,
 }
-pub struct Job {
-    pub rx: Receiver<Update>,
+pub struct Job<T = Update> {
+    pub rx: Receiver<T>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
-impl Job {
+impl<T> Job<T> {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
-impl Drop for Job {
+impl<T> Drop for Job<T> {
     fn drop(&mut self) {
         self.stop();
         if let Some(worker) = self.worker.take() {
@@ -72,19 +75,16 @@ pub struct RunRequest {
 fn start(
     work: impl FnOnce(&Sender<Update>, &AtomicBool) -> io::Result<ExitStatus> + Send + 'static,
 ) -> Job {
-    let (tx, rx) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let cancelled = Arc::clone(&stop);
-    let worker = thread::spawn(move || {
+    spawn(move |tx, cancelled| {
         let clock = Instant::now();
-        let result = work(&tx, &cancelled);
+        let result = work(tx, cancelled);
         let message = match &result {
-            _ if cancelled.load(Ordering::Relaxed) => "Stopped".to_owned(),
-            Ok(status) if status.success() => "Completed".to_owned(),
-            Ok(_) => "Failed".to_owned(),
+            _ if cancelled.load(Ordering::Relaxed) => "Stopped",
+            Ok(status) if status.success() => "Completed",
+            Ok(_) => "Failed",
             Err(error) => {
                 let _ = tx.send(Update::Output(true, format!("{error}\n")));
-                "Failed".to_owned()
+                "Failed"
             }
         };
         let status = result.ok();
@@ -92,9 +92,16 @@ fn start(
             code: status.and_then(|s| s.code()),
             signal: status.and_then(|s| s.signal()),
             elapsed_ms: clock.elapsed().as_millis() as u64,
-            message,
+            message: message.to_owned(),
         }));
-    });
+    })
+}
+
+fn spawn<T: Send + 'static>(work: impl FnOnce(&Sender<T>, &AtomicBool) + Send + 'static) -> Job<T> {
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&stop);
+    let worker = thread::spawn(move || work(&tx, &cancelled));
     Job {
         rx,
         stop,
@@ -104,101 +111,156 @@ fn start(
 
 pub fn run(request: RunRequest) -> Job {
     start(move |tx, stop| {
-        let cwd = &request.workspace;
-        let tmp = tempfile::tempdir()?;
-        let source = tmp.path().join(
-            request
-                .path
-                .file_name()
-                .ok_or_else(|| io::Error::other("Missing source filename"))?,
-        );
-        let binary = tmp.path().join("program");
-        fs::write(&source, &request.code)?;
-        let mut exec;
-        match request.language {
-            Language::Cpp => {
-                let mut compile =
-                    Command::new(std::env::var_os("CXX").unwrap_or_else(|| "g++".into()));
-                compile
-                    .arg("-std=c++17")
-                    .arg("-iquote")
-                    .arg(request.path.parent().unwrap_or(cwd))
-                    .arg("-I")
-                    .arg(cwd.join("include"))
-                    .arg("-x")
-                    .arg("c++")
-                    .arg(&source)
-                    .arg("-o")
-                    .arg(&binary);
-                let _ = tx.send(Update::Phase(Phase::Compiling));
-                let status = process(&mut compile, cwd, String::new(), tx, stop, 60, true)?;
-                if !status.success() || stop.load(Ordering::Relaxed) {
-                    return Ok(status);
-                }
-                exec = Command::new(&binary);
-            }
-            Language::Java => {
-                let namespace = java_package(&request.code);
-                let parent = request.path.parent().unwrap_or(cwd);
-                let package_path: PathBuf =
-                    namespace.iter().flat_map(|name| name.split('.')).collect();
-                let root = if parent.ends_with(&package_path) {
-                    parent
-                        .ancestors()
-                        .nth(package_path.components().count())
-                        .unwrap_or(cwd)
-                } else {
-                    cwd
-                };
-                let mut compile = Command::new("javac");
-                compile
-                    .arg("-d")
-                    .arg(tmp.path())
-                    .arg("-sourcepath")
-                    .arg(std::env::join_paths([root, cwd]).map_err(io::Error::other)?)
-                    .arg(&source);
-                let _ = tx.send(Update::Phase(Phase::Compiling));
-                let status = process(&mut compile, cwd, String::new(), tx, stop, 60, true)?;
-                if !status.success() || stop.load(Ordering::Relaxed) {
-                    return Ok(status);
-                }
-                let name = request
-                    .path
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Main");
-                exec = Command::new("java");
-                exec.arg("-cp")
-                    .arg(tmp.path())
-                    .arg(namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}.{name}")));
-            }
-            Language::Python => {
-                exec = Command::new("python3");
-                exec.args(["-u", "-c", include_str!("run-py.py")])
-                    .arg(&request.path)
-                    .arg(&source);
-            }
-            Language::JavaScript => {
-                let bootstrap_dir = tmp.path().join("runner");
-                fs::create_dir(&bootstrap_dir)?;
-                let bootstrap = bootstrap_dir.join("run-js.cjs");
-                fs::write(&bootstrap, include_str!("run-js.cjs"))?;
-                exec = Command::new("node");
-                exec.arg("--require")
-                    .arg(bootstrap)
-                    .arg("--")
-                    .arg(&request.path)
-                    .env("QUANTUM_RUN_SNAPSHOT", &source);
-            }
-            _ => {
-                return Err(io::Error::other(
-                    "Run supports C++, Python, Java and JavaScript",
-                ))
+        match prepare(&request, |compile| {
+            let _ = tx.send(Update::Phase(Phase::Compiling));
+            process(
+                compile,
+                &request.workspace,
+                String::new(),
+                tx,
+                stop,
+                60,
+                true,
+            )
+        })? {
+            Prepared::Failed(status) => Ok(status),
+            Prepared::Ready(program) => {
+                let _ = tx.send(Update::Phase(Phase::Running));
+                process(
+                    &mut program.command(),
+                    &request.workspace,
+                    request.input,
+                    tx,
+                    stop,
+                    30,
+                    false,
+                )
             }
         }
-        let _ = tx.send(Update::Phase(Phase::Running));
-        process(&mut exec, cwd, request.input, tx, stop, 30, false)
     })
+}
+
+struct Program {
+    directory: tempfile::TempDir,
+    template: Command,
+}
+
+impl Program {
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.template.get_program());
+        command.args(self.template.get_args());
+        for (name, value) in self.template.get_envs() {
+            if let Some(value) = value {
+                command.env(name, value);
+            } else {
+                command.env_remove(name);
+            }
+        }
+        command
+    }
+}
+
+enum Prepared {
+    Ready(Program),
+    Failed(ExitStatus),
+}
+
+fn prepare(
+    request: &RunRequest,
+    compile_once: impl FnOnce(&mut Command) -> io::Result<ExitStatus>,
+) -> io::Result<Prepared> {
+    let cwd = &request.workspace;
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join(
+        request
+            .path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Missing source filename"))?,
+    );
+    let binary = tmp.path().join("program");
+    fs::write(&source, &request.code)?;
+    let mut exec;
+    match request.language {
+        Language::Cpp => {
+            let mut compile = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "g++".into()));
+            compile
+                .arg("-std=c++17")
+                .arg("-iquote")
+                .arg(request.path.parent().unwrap_or(cwd))
+                .arg("-I")
+                .arg(cwd.join("include"))
+                .arg("-x")
+                .arg("c++")
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary);
+            let status = compile_once(&mut compile)?;
+            if !status.success() {
+                return Ok(Prepared::Failed(status));
+            }
+            exec = Command::new(&binary);
+        }
+        Language::Java => {
+            let namespace = java_package(&request.code);
+            let parent = request.path.parent().unwrap_or(cwd);
+            let package_path: PathBuf = namespace.iter().flat_map(|name| name.split('.')).collect();
+            let root = if parent.ends_with(&package_path) {
+                parent
+                    .ancestors()
+                    .nth(package_path.components().count())
+                    .unwrap_or(cwd)
+            } else {
+                cwd
+            };
+            let mut compile = Command::new("javac");
+            compile
+                .arg("-d")
+                .arg(tmp.path())
+                .arg("-sourcepath")
+                .arg(std::env::join_paths([root, cwd]).map_err(io::Error::other)?)
+                .arg(&source);
+            let status = compile_once(&mut compile)?;
+            if !status.success() {
+                return Ok(Prepared::Failed(status));
+            }
+            let name = request
+                .path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Main");
+            exec = Command::new("java");
+            exec.arg("-cp")
+                .arg(tmp.path())
+                .arg(namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}.{name}")));
+        }
+        Language::Python => {
+            exec = Command::new("python3");
+            exec.args(["-u", "-c", include_str!("run-py.py")])
+                .arg(&request.path)
+                .arg(&source);
+        }
+        Language::JavaScript => {
+            let bootstrap_dir = tmp.path().join("runner");
+            fs::create_dir(&bootstrap_dir)?;
+            let bootstrap = bootstrap_dir.join("run-js.cjs");
+            fs::write(&bootstrap, include_str!("run-js.cjs"))?;
+            exec = Command::new("node");
+            exec.arg("--require")
+                .arg(bootstrap)
+                .arg("--")
+                .arg(&request.path)
+                .env("QUANTUM_RUN_SNAPSHOT", &source);
+        }
+        _ => {
+            return Err(io::Error::other(
+                "Run supports C++, Python, Java and JavaScript",
+            ))
+        }
+    }
+    Ok(Prepared::Ready(Program {
+        directory: tmp,
+        template: exec,
+    }))
 }
 
 fn java_package(mut code: &str) -> Option<String> {
@@ -279,10 +341,36 @@ fn feed(mut pipe: impl Write, mut input: &[u8], finished: &AtomicBool) {
     }
 }
 
-fn pump(mut pipe: impl Read, is_error: bool, tx: Sender<Update>, finished: &AtomicBool) {
+const STREAM_LIMIT: usize = 1024 * 1024;
+const CASE_LIMIT: usize = 256 * 1024;
+
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl Capture {
+    fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        if self.truncated {
+            text.push_str("\n[Output limit reached]\n");
+        }
+        text
+    }
+}
+
+type Stream<'a> = Option<(&'a Sender<Update>, bool)>;
+
+fn pump(mut pipe: impl Read, stream: Stream<'_>, finished: &AtomicBool) -> Capture {
     let mut buf = [0; 4096];
     let mut pending = Vec::new();
-    let mut remaining: usize = 1024 * 1024;
+    let mut capture = Capture::default();
+    let mut remaining = if stream.is_some() {
+        STREAM_LIMIT
+    } else {
+        CASE_LIMIT
+    };
     loop {
         let child_exited = finished.load(Ordering::Relaxed);
         let n = match pipe.read(&mut buf) {
@@ -296,38 +384,45 @@ fn pump(mut pipe: impl Read, is_error: bool, tx: Sender<Update>, finished: &Atom
             Err(_) => break,
         };
         let used = n.min(remaining);
-        if used == 0 && child_exited {
-            break;
-        }
-        if used == 0 {
-            continue;
-        }
         remaining -= used;
-        pending.extend(&buf[..used]);
-        let suffix = std::str::from_utf8(&pending)
-            .err()
-            .filter(|e| e.error_len().is_none())
-            .map_or(pending.len(), |e| e.valid_up_to());
-        if suffix > 0 {
+        if let Some((tx, is_error)) = stream {
+            pending.extend(&buf[..used]);
+            let suffix = std::str::from_utf8(&pending)
+                .err()
+                .filter(|e| e.error_len().is_none())
+                .map_or(pending.len(), |e| e.valid_up_to());
+            if suffix > 0 {
+                let _ = tx.send(Update::Output(
+                    is_error,
+                    String::from_utf8_lossy(&pending[..suffix]).into_owned(),
+                ));
+                pending.drain(..suffix);
+            }
+        } else {
+            capture.bytes.extend_from_slice(&buf[..used]);
+        }
+        if used < n {
+            capture.truncated = true;
+            if child_exited {
+                break;
+            }
+        }
+    }
+    if let Some((tx, is_error)) = stream {
+        if !pending.is_empty() {
             let _ = tx.send(Update::Output(
                 is_error,
-                String::from_utf8_lossy(&pending[..suffix]).into_owned(),
+                String::from_utf8_lossy(&pending).into_owned(),
             ));
-            pending.drain(..suffix);
         }
-        if remaining == 0 {
+        if capture.truncated {
             let _ = tx.send(Update::Output(
                 is_error,
                 "\n[Output limit reached]\n".into(),
             ));
         }
     }
-    if !pending.is_empty() {
-        let _ = tx.send(Update::Output(
-            is_error,
-            String::from_utf8_lossy(&pending).into_owned(),
-        ));
-    }
+    capture
 }
 
 fn process(
@@ -339,6 +434,31 @@ fn process(
     secs: u64,
     compiler: bool,
 ) -> io::Result<ExitStatus> {
+    execute(
+        cmd,
+        cwd,
+        &input,
+        stop,
+        Duration::from_secs(secs),
+        Some((tx, compiler)),
+    )?
+    .status
+}
+
+struct Execution {
+    status: io::Result<ExitStatus>,
+    stdout: Capture,
+    stderr: Capture,
+}
+
+fn execute(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &str,
+    stop: &AtomicBool,
+    timeout: Duration,
+    stream: Stream<'_>,
+) -> io::Result<Execution> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     if stop.load(Ordering::Relaxed) {
         return Err(io::Error::other("Stopped"));
@@ -363,45 +483,179 @@ fn process(
         let _ = child.wait();
         return Err(error);
     }
-    let t1 = tx.clone();
-    let t2 = tx.clone();
-    let done = Arc::new(AtomicBool::new(false));
-    let input_done = Arc::clone(&done);
-    let stdout_done = Arc::clone(&done);
-    let stderr_done = Arc::clone(&done);
-    let input_thread = thread::spawn(move || feed(stdin, input.as_bytes(), &input_done));
-    let reader1 = thread::spawn(move || pump(stdout, compiler, t1, &stdout_done));
-    let reader2 = thread::spawn(move || pump(stderr, true, t2, &stderr_done));
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let input_thread = scope.spawn(|| feed(stdin, input.as_bytes(), &done));
+        let reader1 = scope.spawn(|| pump(stdout, stream, &done));
+        let reader2 = scope.spawn(|| pump(stderr, stream.map(|(tx, _)| (tx, true)), &done));
+        let clock = Instant::now();
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Err(error) => break Err(error),
+                Ok(None) => {}
+            }
+            if stop.load(Ordering::Relaxed) || clock.elapsed() >= timeout {
+                // The child is in its own process group, including compiler helpers.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+                let status = child.wait();
+                if stop.load(Ordering::Relaxed) {
+                    break status;
+                }
+                break Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{program} timed out after {}s", timeout.as_secs_f64()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(15));
+        };
+        // A child that exited can still have descendants holding its pipes open.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+        done.store(true, Ordering::Relaxed);
+        let _ = input_thread.join();
+        Ok(Execution {
+            status: result,
+            stdout: reader1.join().unwrap(),
+            stderr: reader2.join().unwrap(),
+        })
+    })
+}
+
+pub enum SuiteUpdate {
+    Compiling,
+    BuildLog(String),
+    Running,
+    Case(CaseResult),
+    Finished(SuiteFinish),
+}
+
+pub enum SuiteFinish {
+    Completed,
+    Stopped,
+    BuildFailed(String),
+}
+
+pub fn run_suite(request: RunRequest, cases: Vec<TestCase>) -> Job<SuiteUpdate> {
+    let workers = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(4);
+    run_suite_with(request, cases, workers, Duration::from_secs(5))
+}
+
+pub(crate) fn run_suite_with(
+    request: RunRequest,
+    cases: Vec<TestCase>,
+    workers: usize,
+    timeout: Duration,
+) -> Job<SuiteUpdate> {
+    spawn(move |tx, stop| {
+        let prepared = prepare(&request, |compiler| {
+            let _ = tx.send(SuiteUpdate::Compiling);
+            let run = execute(
+                compiler,
+                &request.workspace,
+                "",
+                stop,
+                Duration::from_secs(60),
+                None,
+            )?;
+            let mut log = run.stdout.text();
+            if !log.is_empty() && !log.ends_with('\n') {
+                log.push('\n');
+            }
+            log.push_str(&run.stderr.text());
+            let _ = tx.send(SuiteUpdate::BuildLog(log));
+            run.status
+        });
+        let finish = match prepared {
+            _ if stop.load(Ordering::Relaxed) => SuiteFinish::Stopped,
+            Err(error) => SuiteFinish::BuildFailed(error.to_string()),
+            Ok(Prepared::Failed(status)) => {
+                SuiteFinish::BuildFailed(format!("Compiler exited with {status}"))
+            }
+            Ok(Prepared::Ready(program)) => {
+                let _ = tx.send(SuiteUpdate::Running);
+                let next = AtomicUsize::new(0);
+                thread::scope(|scope| {
+                    for _ in 0..workers.max(1).min(cases.len()) {
+                        scope.spawn(|| {
+                            while !stop.load(Ordering::Relaxed) {
+                                let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed))
+                                else {
+                                    break;
+                                };
+                                let result = run_case(&program, case, stop, timeout);
+                                if tx.send(SuiteUpdate::Case(result)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if stop.load(Ordering::Relaxed) {
+                    SuiteFinish::Stopped
+                } else {
+                    SuiteFinish::Completed
+                }
+            }
+        };
+        let _ = tx.send(SuiteUpdate::Finished(finish));
+    })
+}
+
+fn run_case(
+    program: &Program,
+    case: &TestCase,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> CaseResult {
     let clock = Instant::now();
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Err(error) => break Err(error),
-            Ok(None) => {}
-        }
-        if stop.load(Ordering::Relaxed) || clock.elapsed() > Duration::from_secs(secs) {
-            // The child is in its own process group, including compiler helpers.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-            let status = child.wait();
-            if stop.load(Ordering::Relaxed) {
-                break status;
-            }
-            break Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{program} timed out after {secs}s"),
-            ));
-        }
-        thread::sleep(Duration::from_millis(15));
+    let execution = tempfile::tempdir_in(program.directory.path()).and_then(|cwd| {
+        execute(
+            &mut program.command(),
+            cwd.path(),
+            &case.input,
+            stop,
+            timeout,
+            None,
+        )
+    });
+    let elapsed_ms = clock.elapsed().as_millis() as u64;
+    let (status, stdout, stderr) = match execution {
+        Ok(result) => (result.status, result.stdout, result.stderr),
+        Err(error) => (Err(error), Capture::default(), Capture::default()),
     };
-    // A child that exited can still have descendants holding its pipes open.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+    let (verdict, detail, mismatch) = if stop.load(Ordering::Relaxed) {
+        (Verdict::Stopped, String::new(), None)
+    } else {
+        match status {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                (Verdict::TimedOut, error.to_string(), None)
+            }
+            Err(error) => (Verdict::RuntimeError, error.to_string(), None),
+            Ok(status) if !status.success() => (Verdict::RuntimeError, status.to_string(), None),
+            Ok(_) if stdout.truncated => (
+                Verdict::OutputLimit,
+                "Standard output exceeded 256 KiB".into(),
+                None,
+            ),
+            Ok(_) => match case.compare(&stdout.bytes) {
+                Some(diff) => (Verdict::WrongAnswer, String::new(), Some(diff)),
+                None => (Verdict::Passed, String::new(), None),
+            },
+        }
+    };
+    CaseResult {
+        id: case.id,
+        verdict,
+        detail,
+        mismatch,
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+        elapsed_ms,
     }
-    done.store(true, Ordering::Relaxed);
-    let _ = input_thread.join();
-    let _ = reader1.join();
-    let _ = reader2.join();
-    result
 }

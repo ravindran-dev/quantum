@@ -60,6 +60,12 @@ impl TextInput {
         self.replace(range, text);
     }
 
+    pub fn can_insert(&self, text: &str) -> bool {
+        let selected = self.selection().map_or(0, |range| range.len());
+        self.limit
+            .is_none_or(|limit| self.text.len() - selected + text.len() <= limit)
+    }
+
     pub fn append(&mut self, text: &str) {
         let end = self.text.len();
         self.replace(end..end, text);
@@ -156,7 +162,7 @@ impl TextInput {
                     0
                 } else {
                     self.text[..self.cursor]
-                        .rfind('\n')
+                        .rfind(['\r', '\n'])
                         .map_or(0, |pos| pos + 1)
                 };
                 self.move_to(cursor, shift);
@@ -166,7 +172,7 @@ impl TextInput {
                     self.text.len()
                 } else {
                     self.text[self.cursor..]
-                        .find('\n')
+                        .find(['\r', '\n'])
                         .map_or(self.text.len(), |pos| self.cursor + pos)
                 };
                 self.move_to(cursor, shift);
@@ -236,9 +242,9 @@ impl<'a> Layout<'a> {
         let mut start = 0;
         let mut column = 0;
         for (byte, glyph) in text.grapheme_indices(true) {
-            if glyph == "\n" {
+            if matches!(glyph, "\n" | "\r\n" | "\r") {
                 rows.push(start..byte);
-                start = byte + 1;
+                start = byte + glyph.len();
                 column = 0;
                 continue;
             }

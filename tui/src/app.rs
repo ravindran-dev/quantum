@@ -3,6 +3,7 @@ use crate::{
     completion::{self, Completion},
     editor::{Document, Position, SaveSnapshot, TAB_SIZE},
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
+    test_cases::{CaseAction, Detail, Panel as Cases},
     text_input::TextInput,
     workspace::Workspace,
 };
@@ -23,6 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "app_cases.rs"]
+mod app_cases;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Rail,
@@ -31,6 +35,7 @@ pub enum Focus {
     Input,
     Output,
     Ai,
+    Tests,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -60,6 +65,7 @@ pub enum Confirm {
     Quit,
     Close(usize),
     Delete(PathBuf),
+    DeleteCase(u64),
     Restore(PathBuf, String),
 }
 #[derive(Clone, Copy)]
@@ -81,6 +87,7 @@ pub enum CommandId {
     FileActions,
     New,
     Run,
+    TestCases,
     Stop,
     Console,
     Ai,
@@ -149,6 +156,11 @@ pub const COMMANDS: &[Action] = &[
         label: "Run / rerun active file",
         keys: "F5",
         kind: CommandId::Run,
+    },
+    Action {
+        label: "Test Cases",
+        keys: "F10",
+        kind: CommandId::TestCases,
     },
     Action {
         label: "Stop execution / analysis",
@@ -235,6 +247,11 @@ pub struct Hitboxes {
     pub ai_prompt: Rect,
     pub ai_review: Rect,
     pub console_tabs: Rect,
+    pub case_panel: Rect,
+    pub case_rows: Vec<(usize, Rect)>,
+    pub case_actions: Vec<(CaseAction, Rect)>,
+    pub case_details: Vec<(Detail, Rect)>,
+    pub case_fields: [Rect; 3],
     pub tree_top: usize,
     pub gutter: u16,
 }
@@ -293,6 +310,7 @@ pub struct App {
     pub nav: usize,
     pub overlay: Option<Overlay>,
     pub console: Console,
+    pub cases: Cases,
     pub ai: Chat,
     pub phase: Phase,
     pub frame: usize,
@@ -367,6 +385,7 @@ impl App {
                 scroll: 0,
                 outcome: None,
             },
+            cases: Cases::default(),
             ai: Chat {
                 draft: TextInput::with_limit(16 * 1024),
                 ..Chat::default()
@@ -449,6 +468,7 @@ impl App {
             self.notice = None;
         }
         self.tick_save();
+        self.cases.tick();
         if self
             .run_done
             .is_some_and(|n| n.elapsed() > Duration::from_secs(2))
@@ -799,7 +819,12 @@ impl App {
                 self.overlay(Dialog::New(directory(&p), false));
             }
             Run => self.run(),
+            TestCases => self.toggle_test_cases(),
             Stop => {
+                if self.cases.running() && (self.focus != Focus::Ai || self.ai_job.is_none()) {
+                    self.cases.stop();
+                    return;
+                }
                 let job = if self.focus == Focus::Ai {
                     self.ai_job.as_ref().or(self.job.as_ref())
                 } else {
@@ -810,6 +835,7 @@ impl App {
                 }
             }
             Console => {
+                self.cases.open = false;
                 self.console.open = !(self.console.open && self.hits.console_tabs.width > 0);
                 self.focus = if self.console.open {
                     Focus::Input
@@ -840,6 +866,7 @@ impl App {
                 self.console.outcome = None;
             }
             Errors => {
+                self.cases.open = false;
                 self.console.open = true;
                 self.console.errors = !self.console.errors;
                 self.console.scroll = 0;
@@ -1035,7 +1062,7 @@ impl App {
         self.tell(message, true);
     }
     fn run(&mut self) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.cases.running() {
             self.tell("A run is already active", true);
             return;
         }
@@ -1054,6 +1081,7 @@ impl App {
         self.job = Some(jobs::run(request));
         self.phase = Phase::Running;
         self.run_done = None;
+        self.cases.open = false;
         self.console.open = true;
         self.console.errors = false;
         self.console.output.clear();
@@ -1185,6 +1213,10 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         self.cancel_ctrl_tap();
         self.completion = None;
+        if self.cases.editor.is_some() {
+            self.paste_test_case(text);
+            return;
+        }
         let text = clean(text);
         if let Some(p) = self.overlay.as_mut() {
             if matches!(p.dialog, Dialog::AiReview(_)) {
@@ -1236,7 +1268,9 @@ impl App {
             all.push(Focus::Tree);
         }
         all.push(Focus::Editor);
-        if self.console.open {
+        if self.cases.open {
+            all.push(Focus::Tests);
+        } else if self.console.open {
             all.extend([Focus::Input, Focus::Output]);
         }
         if self.ai.open {
@@ -1390,6 +1424,10 @@ impl App {
         {
             k.modifiers.insert(M::SHIFT);
         }
+        if self.cases.editor.is_some() {
+            self.test_case_editor_key(k);
+            return;
+        }
         if self.focus == Focus::Editor && self.mode == Mode::Insert && self.overlay.is_none() {
             match (k.code, k.modifiers) {
                 (K::Char(' '), M::CONTROL) if !self.ctrl_tap_supported => {
@@ -1440,6 +1478,7 @@ impl App {
                 K::Char('l') if self.ai.open => Some(Focus::Ai),
                 K::Char('l') => return,
                 K::Char('j') if self.focus != Focus::Input => {
+                    self.cases.open = false;
                     self.console.open = true;
                     Some(Focus::Input)
                 }
@@ -1536,6 +1575,7 @@ impl App {
                 7 => self.dispatch(CommandId::Errors),
                 8 => self.dispatch(CommandId::Ai),
                 9 => self.dispatch(CommandId::Refresh),
+                10 => self.dispatch(CommandId::TestCases),
                 _ => {}
             }
             return;
@@ -1593,6 +1633,7 @@ impl App {
                 _ => {}
             },
             Focus::Ai => self.ai_key(k),
+            Focus::Tests => self.test_case_key(k),
         }
     }
     fn ai_key(&mut self, k: KeyEvent) {
@@ -1831,6 +1872,7 @@ impl App {
                 });
                 match result {
                     Ok(new) => {
+                        let cases = self.rename_test_cases(&path, &new);
                         for doc in &mut self.docs {
                             remap_path(&mut doc.path, &path, &new);
                         }
@@ -1861,7 +1903,13 @@ impl App {
                         self.locate(&new);
                         self.focus = focus;
                         self.tree_open = tree_open;
-                        self.tell("Renamed", false);
+                        match cases {
+                            Ok(()) => self.tell("Renamed", false),
+                            Err(error) => self.tell(
+                                format!("File renamed. Could not move test cases. {error}"),
+                                true,
+                            ),
+                        }
                     }
                     Err(e) => self.tell(e.to_string(), true),
                 }
@@ -1959,6 +2007,7 @@ impl App {
                 self.tell("Wait for the file to finish saving", false);
             }
             Confirm::Quit => self.exit = true,
+            Confirm::DeleteCase(id) => self.remove_test_case(id),
             Confirm::Close(i) => {
                 if self
                     .saving
@@ -2054,6 +2103,9 @@ impl App {
         if !matches!(e.kind, MouseEventKind::Moved) {
             self.cancel_ctrl_tap();
             self.completion = None;
+        }
+        if self.test_cases_mouse(e) {
+            return;
         }
         let has =
             |r: Rect| e.column >= r.x && e.column < r.right() && e.row >= r.y && e.row < r.bottom();
@@ -2212,7 +2264,7 @@ fn directory(p: &Path) -> PathBuf {
         p.parent().unwrap_or(p).to_owned()
     }
 }
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
         .collect::<String>()

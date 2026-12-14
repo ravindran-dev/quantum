@@ -5,6 +5,7 @@ mod completion;
 mod design;
 mod editor;
 mod jobs;
+mod test_cases;
 mod text_input;
 mod ui;
 mod workspace;
@@ -228,7 +229,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         app.tick();
-        let insert_cursor = (matches!(app.focus, app::Focus::Ai | app::Focus::Input)
+        let insert_cursor = (app.cases.editor.is_some()
+            || matches!(app.focus, app::Focus::Ai | app::Focus::Input)
             || app.focus == app::Focus::Editor && app.mode == app::Mode::Insert)
             && app.overlay.is_none();
         if insert_cursor != beam {

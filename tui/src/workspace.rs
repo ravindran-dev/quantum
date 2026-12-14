@@ -1,6 +1,7 @@
 use crate::{
     boilerplate,
     editor::{atomic_write, filename},
+    test_cases::CaseStore,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,6 +56,7 @@ pub struct Workspace {
     pub index: Vec<PathBuf>,
     pub expanded: HashSet<PathBuf>,
     pub state: State,
+    pub cases: CaseStore,
     state_path: PathBuf,
 }
 impl Workspace {
@@ -86,6 +88,7 @@ impl Workspace {
             index: vec![],
             expanded: HashSet::new(),
             state,
+            cases: CaseStore::new(state_dir.join("test-cases.json")),
             state_path,
         };
         workspace.refresh();

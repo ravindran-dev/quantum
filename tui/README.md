@@ -25,6 +25,7 @@ The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers.
 | F2 / F9 | File actions / refresh workspace tree |
 | F4 / F7 | Toggle console / switch between output and diagnostics |
 | F5 / F6 | Run again using current STDIN / stop |
+| F10 | Open or focus Test Cases, then close the focused panel |
 | F8 | Open or focus Quantum AI, or close it when focused |
 | Enter / Shift+Enter | Send a chat message / insert a newline (Alt+Enter also works) |
 | Arrows / Shift+Arrows | Move the caret / select text in the chat prompt or STDIN |
@@ -50,6 +51,12 @@ In Insert mode, brackets, quotes, and backticks close automatically. Type the cl
 After two identifier characters, QuantumIDE suggests names from open buffers and common built-ins for C++, Python, Java, JavaScript, and Rust. Keep typing to refine or dismiss the suggestion. Tap **Ctrl** in Kitty to accept it, or use **Ctrl+Space** in other terminals. Tab still indents in Insert mode.
 
 The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
+
+Open **Test Cases** with **F10** and press **n** to add a named case. Tab through the name, multiline STDIN, and multiline expected output. **Ctrl+S** saves the case automatically to local IDE state for that source file. Use **e** to edit, **d** to duplicate, and **x** to remove a case.
+
+Press **a** to run all cases, **r** to run the selected case, or **f** to rerun failures after a fix. Each run uses the current editor buffer, compiles C++ or Java once, and runs up to four cases in parallel with separate working directories and a five-second timeout each. **F6** stops the suite. The Result tab shows the verdict and first mismatch. Tabs **2** through **5** show input, expected output, actual output, and diagnostics. **Esc** returns focus to the editor.
+
+The default comparison normalizes CRLF, ignores spaces and tabs at line ends, and allows one final newline. Internal spaces and blank lines still count. Press **Alt+M** while editing a case for exact comparison. Standard output exceeding 256 KiB receives an Output Limit verdict.
 
 Quantum AI attaches the active editor buffer when you send a message and includes recent chat turns about that file. Ask mode answers questions. Edit & Save writes valid changes directly to the active file and updates its editor buffer. Press **Ctrl+R** to view the latest saved diff. Use **u**, then **Ctrl+S**, to undo and save the reversal, or open the previous version in Local History. QuantumIDE checks the buffer and the on-disk file before saving.
 
