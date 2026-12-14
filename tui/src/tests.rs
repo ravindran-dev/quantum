@@ -124,6 +124,90 @@ fn runs_cpp_with_input_and_reports_compiler_errors() {
     assert!(errors.contains("error:"));
 }
 
+fn wait_for_run(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.console.outcome.is_none() {
+        assert!(Instant::now() < deadline, "run did not finish");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn failed_compile_opens_the_first_diagnostic_in_a_narrow_terminal() {
+    if !std::process::Command::new("g++")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.cpp");
+    fs::write(
+        &file,
+        "#error FIRST_ERROR\n".to_owned() + &"#warning FOLLOW_UP\n".repeat(16),
+    )
+    .unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    app.console.open = false;
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(app.hits.output.is_empty());
+
+    key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+    wait_for_run(&mut app);
+    assert!(app.console.failed());
+    assert!(app.focus == Focus::Editor);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let visible_diagnostics = |terminal: &Terminal<TestBackend>, app: &App| {
+        let buffer = terminal.backend().buffer();
+        let output = app.hits.output;
+        (output.y..output.bottom())
+            .flat_map(|row| (output.x..output.right()).map(move |col| buffer[(col, row)].symbol()))
+            .collect::<String>()
+    };
+    assert!(visible_diagnostics(&terminal, &app).contains("FIRST_ERROR"));
+
+    app.focus = Focus::Output;
+    key(&mut app, KeyCode::End, KeyModifiers::NONE);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(visible_diagnostics(&terminal, &app).contains("FOLLOW_UP"));
+    assert!(!visible_diagnostics(&terminal, &app).contains("FIRST_ERROR"));
+    key(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(visible_diagnostics(&terminal, &app).contains("FIRST_ERROR"));
+
+    key(&mut app, KeyCode::F(4), KeyModifiers::NONE);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(app.hits.output.is_empty());
+}
+
+#[test]
+fn failed_run_with_only_stdout_reports_its_exit_status() {
+    if !std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.py");
+    fs::write(&file, "print('Program output')\nraise SystemExit(7)\n").unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+    wait_for_run(&mut app);
+    assert!(app.console.failed());
+    assert!(app.console.errors);
+    assert!(app.console.diagnostics.contains("exited with status 7"));
+    key(&mut app, KeyCode::F(7), KeyModifiers::NONE);
+    assert!(!app.console.errors);
+    assert_eq!(app.console.output.trim(), "Program output");
+}
+
 #[test]
 fn streams_and_stops_a_running_job() {
     if std::process::Command::new("python3")

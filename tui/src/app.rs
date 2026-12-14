@@ -252,6 +252,33 @@ pub struct Console {
     pub scroll: usize,
     pub outcome: Option<Outcome>,
 }
+impl Console {
+    pub fn failed(&self) -> bool {
+        self.outcome.as_ref().is_some_and(|o| o.message == "Failed")
+    }
+
+    fn show_failure(&mut self, result: &Outcome) {
+        self.open = true;
+        self.errors = true;
+        self.scroll = 0;
+        if self.diagnostics.trim().is_empty() {
+            self.diagnostics = match (result.code, result.signal) {
+                (Some(code), _) => format!("Process exited with status {code}."),
+                (_, Some(signal)) => format!("Process was terminated by signal {signal}."),
+                _ => "Run failed without a diagnostic message.".into(),
+            };
+            if !self.output.trim().is_empty() {
+                self.diagnostics
+                    .push_str("\nPress F7 to view program output.");
+            }
+        }
+    }
+
+    fn scroll_by(&mut self, lines: isize) {
+        let delta = if self.errors { lines } else { -lines };
+        self.scroll = self.scroll.saturating_add_signed(delta);
+    }
+}
 pub struct App {
     pub ws: Workspace,
     pub docs: Vec<Document>,
@@ -459,8 +486,8 @@ impl App {
                             None,
                         );
                     }
-                    if result.message == "Failed" && !self.console.diagnostics.is_empty() {
-                        self.console.errors = true;
+                    if self.phase == Phase::Failed {
+                        self.console.show_failure(&result);
                     }
                     self.console.outcome = Some(result);
                     self.job = None;
@@ -1467,13 +1494,12 @@ impl App {
             Focus::Editor => self.editor_key(k),
             Focus::Input => self.input_key(k),
             Focus::Output => match k.code {
-                K::Up | K::Char('k') => self.console.scroll += 1,
-                K::Down | K::Char('j') => {
-                    self.console.scroll = self.console.scroll.saturating_sub(1)
-                }
-                K::PageUp => self.console.scroll += 8,
-                K::PageDown => self.console.scroll = self.console.scroll.saturating_sub(8),
-                K::End => self.console.scroll = 0,
+                K::Up | K::Char('k') => self.console.scroll_by(-1),
+                K::Down | K::Char('j') => self.console.scroll_by(1),
+                K::PageUp => self.console.scroll_by(-8),
+                K::PageDown => self.console.scroll_by(8),
+                K::Home => self.console.scroll = if self.console.errors { 0 } else { usize::MAX },
+                K::End => self.console.scroll = if self.console.errors { usize::MAX } else { 0 },
                 K::Esc => self.focus = Focus::Editor,
                 _ => {}
             },
@@ -2047,7 +2073,7 @@ impl App {
                     .saturating_add_signed(delta)
                     .min(self.ws.entries.len().saturating_sub(1));
             } else if has(self.hits.output) {
-                self.console.scroll = self.console.scroll.saturating_add_signed(-delta);
+                self.console.scroll_by(delta);
             } else if has(self.hits.input) {
                 self.console.input.scroll(delta);
             } else if has(self.hits.ai_draft) {

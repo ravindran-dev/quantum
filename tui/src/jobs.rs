@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd},
-        unix::process::CommandExt,
+        unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -37,6 +37,7 @@ pub enum Update {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outcome {
     pub code: Option<i32>,
+    pub signal: Option<i32>,
     pub elapsed_ms: u64,
     pub message: String,
 }
@@ -86,8 +87,10 @@ fn start(
                 "Failed".to_owned()
             }
         };
+        let status = result.ok();
         let _ = tx.send(Update::Finished(Outcome {
-            code: result.ok().and_then(|s| s.code()),
+            code: status.and_then(|s| s.code()),
+            signal: status.and_then(|s| s.signal()),
             elapsed_ms: clock.elapsed().as_millis() as u64,
             message,
         }));

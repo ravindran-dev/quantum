@@ -74,10 +74,13 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if rail > 0 {
         navigation(f, rail_area, app, &d, nav_labels);
     }
+    let failed = app.console.failed();
     let show_console = app.console.open
-        && (compact || matches!(app.focus, Focus::Input | Focus::Output))
-        && (app.focus != Focus::Ai || all.height >= 25);
-    let console_height = if show_console {
+        && (failed || compact || matches!(app.focus, Focus::Input | Focus::Output))
+        && (failed || app.focus != Focus::Ai || all.height >= 25);
+    let console_height = if show_console && failed && app.console.errors {
+        (all.height / 3).clamp(8, 14)
+    } else if show_console {
         (all.height / 4).clamp(6, 12)
     } else {
         0
@@ -764,13 +767,8 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         .lines()
         .filter(|s| s.contains("error:") || s.contains("Error"))
         .count();
-    let failed = app
-        .console
-        .outcome
-        .as_ref()
-        .is_some_and(|outcome| outcome.message == "Failed");
     let count = count.max(usize::from(
-        failed && !app.console.diagnostics.trim().is_empty(),
+        app.console.failed() && !app.console.diagnostics.trim().is_empty(),
     ));
     let outcome = app.console.outcome.as_ref().map_or(String::new(), |o| {
         format!(
@@ -803,14 +801,29 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     ]);
     f.render_widget(Paragraph::new(tabs_line).style(d.panel()), tabs);
     app.hits.console_tabs = tabs;
-    let [input, output] =
-        Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)]).areas(body);
-    let input = r_inset(input, 0);
-    let output = r_inset(output, 1);
     let label = |s| Span::styled(s, Style::default().fg(d.blue).add_modifier(Modifier::BOLD));
-    let a = d
-        .block(Borders::ALL, app.focus == Focus::Input)
-        .title(label(" STDIN "));
+    let output = if app.console.errors && app.focus != Focus::Input {
+        body
+    } else {
+        let [input, output] =
+            Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
+                .areas(body);
+        let block = d
+            .block(Borders::ALL, app.focus == Focus::Input)
+            .title(label(" STDIN "));
+        let inner = block.inner(input);
+        f.render_widget(block, input);
+        app.hits.input = inner;
+        text_input(
+            f,
+            inner,
+            &mut app.console.input,
+            d,
+            app.focus == Focus::Input && app.overlay.is_none(),
+            "Type or paste program input",
+        );
+        r_inset(output, 1)
+    };
     let b = d
         .block(Borders::ALL, app.focus == Focus::Output)
         .title(label(if app.console.errors {
@@ -818,20 +831,9 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         } else {
             " STDOUT "
         }));
-    let inner_a = a.inner(input);
     let inner_b = b.inner(output);
-    f.render_widget(a, input);
     f.render_widget(b, output);
-    app.hits.input = inner_a;
     app.hits.output = inner_b;
-    text_input(
-        f,
-        inner_a,
-        &mut app.console.input,
-        d,
-        app.focus == Focus::Input && app.overlay.is_none(),
-        "Type or paste program input",
-    );
     let text = if app.console.errors {
         &app.console.diagnostics
     } else {
@@ -840,7 +842,11 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     let output_lines = wrapped(text, inner_b.width);
     let max = output_lines.len().saturating_sub(inner_b.height as usize);
     app.console.scroll = app.console.scroll.min(max);
-    let start = max - app.console.scroll;
+    let start = if app.console.errors {
+        app.console.scroll
+    } else {
+        max - app.console.scroll
+    };
     let color = if app.console.errors { d.error } else { d.text };
     if text.is_empty() {
         f.render_widget(
