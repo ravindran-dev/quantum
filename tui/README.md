@@ -6,7 +6,11 @@ Install the standalone TUI on x86-64 or ARM64 Linux:
 curl -fsSL https://raw.githubusercontent.com/ravindran-dev/quantum/main/tui/install.sh | sh
 ```
 
-Run `~/.local/bin/quantumide ~/workspace` to open a folder or pass a filename to open it directly. Use `quantumide` if `~/.local/bin` is on your `PATH`.
+The installer sets up missing C++, Python 3, and Java development tools on systems with APT, DNF, pacman, Zypper, or apk. Installing system packages may require your administrator password.
+
+Open **QuantumIDE TUI** from the app menu, or right-click a source file and choose **Open With → QuantumIDE TUI**. The launcher uses Kitty when installed and otherwise asks your desktop to open a terminal.
+
+From a terminal, run `~/.local/bin/quantumide ~/workspace` to open a folder or pass a filename to open it directly. Use `quantumide` if `~/.local/bin` is on your `PATH`.
 
 The native Linux terminal client works on a local directory. It remembers open tabs, the active file, and cursor positions for each workspace. It saves opens, file versions, runs, and test suite results as they happen in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Local History (**Alt+4**) lists the records from all sessions for files in the current workspace. Each save records the previous version. Select a version in Local History to load it into an editor buffer, then review it and save it to disk with **Ctrl+S**.
 
