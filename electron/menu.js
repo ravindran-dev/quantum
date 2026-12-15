@@ -93,6 +93,21 @@ function createApplicationMenu(mainWindow, callbacks = {}) {
         },
         { type: 'separator' },
         {
+          label: 'Toggle Test Cases',
+          accelerator: 'F10',
+          click: () => mainWindow?.webContents.send('menu:action', 'toggle-test-cases')
+        },
+        {
+          label: 'Run All Test Cases',
+          click: () => mainWindow?.webContents.send('menu:action', 'run-test-cases')
+        },
+        {
+          label: 'Import Test Cases from Markdown…',
+          accelerator: 'Alt+I',
+          click: () => mainWindow?.webContents.send('menu:action', 'import-test-cases')
+        },
+        { type: 'separator' },
+        {
           label: 'Restart Backend Service',
           click: () => callbacks.onRestartBackend?.()
         }
