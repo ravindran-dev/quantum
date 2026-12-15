@@ -1983,7 +1983,7 @@ function App() {
     else if (action === 'run-code') { if (!handledByPage('run-code')) handleRun(); }
     else if (action === 'show-shortcuts') setShowShortcuts(true);
     else if (action === 'show-about') setShowAboutModal(true);
-    else if (action === 'toggle-test-cases') toggleTestCases();
+    else if (action === 'toggle-test-cases') { if (!handledByPage('toggle-test-cases')) toggleTestCases(); }
     else if (action === 'import-test-cases') setShowImportCases(true);
     else if (action === 'run-test-cases') {
       setConsoleSize((size) => (size === 'collapsed' ? 'normal' : size));
@@ -2046,9 +2046,11 @@ function App() {
         e.preventDefault();
         setIsSidebarVisible(prev => !prev);
       }
-      // F10 -> Toggle the Test Cases panel (the desktop app's Run menu handles F10 itself)
-      else if (e.key === 'F10' && !e.ctrlKey && !e.altKey && !e.metaKey && !window.quantumNative?.isDesktop) {
+      // F10 -> Toggle the Test Cases panel. The desktop window has no native menu
+      // bar, so the page handles F10 there too.
+      else if (e.key === 'F10' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault();
+        pageShortcutRef.current = { action: 'toggle-test-cases', at: Date.now() };
         toggleTestCases();
       }
       // Alt+I -> Import test cases from Markdown
@@ -2193,6 +2195,9 @@ function App() {
         onRedo={() => editorRef.current?.trigger('keyboard', 'redo', null)}
         onSelectAll={() => editorRef.current?.trigger('keyboard', 'editor.action.selectAll', null)}
         onOpenAbout={() => setShowAboutModal(true)}
+        onToggleTestCases={toggleTestCases}
+        onRunTestCases={() => menuActionRef.current?.('run-test-cases')}
+        onImportTestCases={() => setShowImportCases(true)}
       />
       
       {/* Main IDE Body */}

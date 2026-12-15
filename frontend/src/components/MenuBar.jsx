@@ -17,7 +17,10 @@ export default function MenuBar({
   onOpenSettings,
   onUndo,
   onRedo,
-  onSelectAll
+  onSelectAll,
+  onToggleTestCases,
+  onRunTestCases,
+  onImportTestCases
 }) {
   const [activeMenu, setActiveMenu] = useState(null);
   const menuBarRef = useRef(null);
@@ -96,6 +99,10 @@ export default function MenuBar({
       items: [
         { label: 'Run Code', shortcut: 'Ctrl+Enter', action: onRunCode },
         { label: 'Debug with AI', action: onDebugCode },
+        { type: 'separator' },
+        { label: 'Toggle Test Cases', shortcut: 'F10', action: onToggleTestCases },
+        { label: 'Run All Test Cases', action: onRunTestCases },
+        { label: 'Import Test Cases from Markdown…', shortcut: 'Alt+I', action: onImportTestCases },
         { type: 'separator' },
         { label: 'Restart Backend Service', action: handleRestartBackend },
       ]

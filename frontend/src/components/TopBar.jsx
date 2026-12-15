@@ -39,7 +39,10 @@ export default function TopBar({
   onToggleFullscreen,
   onUndo,
   onRedo,
-  onSelectAll
+  onSelectAll,
+  onToggleTestCases,
+  onRunTestCases,
+  onImportTestCases
 }) {
   const profileRef = useRef(null);
 
@@ -88,6 +91,9 @@ export default function TopBar({
           onToggleFocusMode={onToggleFocusMode}
           onToggleFullscreen={onToggleFullscreen}
           onRunCode={handleRun}
+          onToggleTestCases={onToggleTestCases}
+          onRunTestCases={onRunTestCases}
+          onImportTestCases={onImportTestCases}
           onDebugCode={onOpenDebug}
           onOpenShortcuts={onOpenShortcuts}
           onOpenAbout={onOpenAbout}
