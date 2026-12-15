@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      windows_installers:
+        description: Build the public Windows installer and portable executable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,11 +91,32 @@ jobs:
           npm ci --prefix backend
       - name: Use the placeholder Firebase config
         run: test -f frontend/src/firebase.js || cp scripts/ci/firebase.placeholder.js frontend/src/firebase.js
+      - name: Bundle Node.js with the Windows app
+        run: node -e "require('node:fs').mkdirSync('bin', {recursive: true}); require('node:fs').copyFileSync(process.execPath, 'bin/node.exe')"
       - name: Package the Windows app
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm run build:frontend
-          npx electron-builder --win dir --publish never
+          npx electron-builder --win dir --x64 --publish never
           test -f dist-electron/win-unpacked/QuantumIDE.exe
           test -f dist-electron/win-unpacked/resources/backend/server.js
+          dist-electron/win-unpacked/resources/bin/node.exe -e "new (require('./dist-electron/win-unpacked/resources/backend/node_modules/better-sqlite3'))(':memory:').close()"
+      - name: Build the Windows installer and portable executable
+        if: inputs.windows_installers
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npx electron-builder --win nsis portable --x64 --publish never
+          version="$(node -p "require('./package.json').version")"
+          mkdir -p windows-release
+          cp "dist-electron/QuantumIDE Setup $version.exe" "windows-release/QuantumIDE-Setup-$version-x64.exe"
+          cp dist-electron/QuantumIDE-Portable.exe windows-release/QuantumIDE-Portable-x64.exe
+          cd windows-release
+          sha256sum *.exe > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7.0.2
+        if: inputs.windows_installers
+        with:
+          name: quantumide-windows-x64
+          path: windows-release/
+          if-no-files-found: error
