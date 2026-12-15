@@ -123,7 +123,7 @@ function createApplicationMenu(mainWindow, callbacks = {}) {
         },
         {
           label: 'Documentation & Quickstart',
-          click: () => shell.openExternal('https://github.com')
+          click: () => shell.openExternal('https://github.com/ravindran-dev/quantum#readme')
         },
         { type: 'separator' },
         {
