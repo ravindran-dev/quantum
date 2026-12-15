@@ -8,7 +8,7 @@ curl -fsSL https://raw.githubusercontent.com/ravindran-dev/quantum/main/tui/inst
 
 The installer sets up missing C++, Python 3, and Java development tools on systems with APT, DNF, pacman, Zypper, or apk. Installing system packages may require your administrator password.
 
-Open **QuantumIDE TUI** from the app menu, or right-click a source file and choose **Open With → QuantumIDE TUI**. The launcher uses Kitty when installed and otherwise asks your desktop to open a terminal.
+Open **QuantumIDE TUI** from the app menu, or right-click a source file and choose **Open With → QuantumIDE TUI**. The installer sets up a dedicated Kitty profile for QuantumIDE's dark theme and image logo. It uses your desktop's terminal when Kitty is unavailable.
 
 From a terminal, run `~/.local/bin/quantumide ~/workspace` to open a folder or pass a filename to open it directly. Use `quantumide` if `~/.local/bin` is on your `PATH`.
 
