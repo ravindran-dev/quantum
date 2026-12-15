@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-release=tui-v0.1.0
+release=tui-v0.1.1
 base="https://github.com/ravindran-dev/quantum/releases/download/$release"
 
 if [ "$(uname -s)" != Linux ]; then

@@ -62,17 +62,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: quantumide-linux-*
           merge-multiple: true
           path: dist/
-      - name: Publish both Linux binaries
+      - name: Publish the installer and Linux binaries
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+          install -m 755 tui/install.sh dist/install-quantumide.sh
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest \
             --title "QuantumIDE TUI ${GITHUB_REF_NAME#tui-v}" \
-            --notes 'Standalone QuantumIDE TUI for x86-64 and ARM64 Linux. See tui/README.md for installation.' \
-            dist/quantumide-linux-{x86_64,aarch64}{,.sha256}
+            --notes-from-tag \
+            dist/install-quantumide.sh dist/quantumide-linux-{x86_64,aarch64}{,.sha256}
