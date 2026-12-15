@@ -917,7 +917,16 @@ export function ShortcutsModal({ onClose }) {
     { key: 'F11', desc: 'Toggle fullscreen editor' },
     { key: 'Esc', desc: 'Close any open modal or dropdown' },
     { key: 'Ctrl + /', desc: 'Toggle line comment' },
-    { key: 'Alt + Up / Down', desc: 'Move current line up / down' }
+    { key: 'Alt + Up / Down', desc: 'Move current line up / down' },
+    { key: 'Tab', desc: 'Accept the inline completion' },
+    { key: 'Alt + ] / Alt + [', desc: 'Next / previous inline completion' },
+    { key: 'Ctrl + Space', desc: 'Open the full suggestion list' },
+    { key: 'F10', desc: 'Toggle the Test Cases panel' },
+    { key: 'Alt + I', desc: 'Import test cases from Markdown' },
+    { key: 'n / e / d / x / m', desc: 'Test Cases: new, edit, duplicate, remove, move' },
+    { key: 'a / r / f', desc: 'Test Cases: run all, run selected, rerun failed' },
+    { key: '1 – 5', desc: 'Test Cases: result, input, expected, actual, errors' },
+    { key: 'Alt + M', desc: 'Test case editor: toggle exact comparison' }
   ];
 
   return (

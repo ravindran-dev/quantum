@@ -20,6 +20,12 @@ import {
 } from './components/Modals';
 import AuthPage from './components/AuthPage';
 import ConflictResolutionModal from './components/ConflictResolutionModal';
+import TestCasesPanel, { isRunnableFile } from './components/TestCasesPanel';
+import ImportCasesDialog from './components/ImportCasesDialog';
+import { starterFor } from './utils/boilerplate';
+import { registerInlineCompletions } from './utils/inlineCompletion';
+import { renameCases } from './utils/testCases';
+import { saveViewState, loadViewState, renameViewState, forgetViewState } from './utils/viewState';
 import {
   loadLocalWorkspace,
   saveLocalWorkspace,
@@ -245,6 +251,17 @@ function App() {
 
   // Console State
   const [activeConsoleTab, setActiveConsoleTab] = useState('console');
+  // Test cases and Markdown import (ported from the TUI)
+  const [showImportCases, setShowImportCases] = useState(false);
+  const [testCaseState, setTestCaseState] = useState({ count: 0, running: false, summary: '' });
+  const [testCaseReload, setTestCaseReload] = useState(0);
+  const [testCaseRunRequest, setTestCaseRunRequest] = useState(0);
+  const activeFileNameRef = useRef(activeFileName);
+  activeFileNameRef.current = activeFileName;
+  const projectFilesRef = useRef(projectFiles);
+  projectFilesRef.current = projectFiles;
+  const viewStateTimerRef = useRef(null);
+  const inlineCompletionRef = useRef(null);
   const [consoleSize, setConsoleSize] = useState('normal'); // 'collapsed', 'normal', 'expanded'
   
   const [consoleHeight, setConsoleHeight] = useState(() => {
@@ -687,8 +704,57 @@ function App() {
   }, [loadWorkspace]);
 
   // Monaco editor configuration & mount
+  const currentUid = () => user?.uid || auth.currentUser?.uid || 'guest';
+
+  const restoreViewState = (fileName) => {
+    const editor = editorRef.current;
+    if (!editor || !fileName) return;
+    const state = loadViewState(currentUid(), fileName);
+    if (state) {
+      try {
+        editor.restoreViewState(state);
+      } catch (_) {
+        // A state saved for older content can point past the end; Monaco clamps most of it.
+      }
+    }
+  };
+
+  const flushViewState = (fileName) => {
+    clearTimeout(viewStateTimerRef.current);
+    if (fileName && editorRef.current) saveViewState(currentUid(), fileName, editorRef.current.saveViewState());
+  };
+
+  // Restore the cursor whenever another file becomes active (tab switch, reload, rename)
+  useEffect(() => {
+    if (activeFileName) restoreViewState(activeFileName);
+  }, [activeFileName]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => () => inlineCompletionRef.current?.dispose(), []);
+
   const handleEditorDidMount = (editor, monaco) => {
     editorRef.current = editor;
+
+    // Inline identifier completion (ghost text), ported from the TUI.
+    // Other open tabs in the same language feed the suggestions.
+    inlineCompletionRef.current?.dispose();
+    inlineCompletionRef.current = registerInlineCompletions(monaco, (languageId) => {
+      const current = activeFileNameRef.current;
+      return projectFilesRef.current
+        .filter((f) => f.name !== current && (f.language || detectLanguage(f.name)) === languageId)
+        .map((f) => f.content || '');
+    });
+
+    // Remember the cursor and scroll position per file
+    const rememberViewState = () => {
+      clearTimeout(viewStateTimerRef.current);
+      viewStateTimerRef.current = setTimeout(() => {
+        const name = activeFileNameRef.current;
+        if (name && editorRef.current) saveViewState(currentUid(), name, editorRef.current.saveViewState());
+      }, 400);
+    };
+    editor.onDidChangeCursorPosition(rememberViewState);
+    editor.onDidScrollChange(rememberViewState);
+    restoreViewState(activeFileNameRef.current);
 
     // Track cursor position
     editor.onDidChangeCursorPosition((e) => {
@@ -1156,6 +1222,7 @@ function App() {
   // Open file
   const openFile = (file) => {
     if (!file) return;
+    if (activeFileName && activeFileName !== file.name) flushViewState(activeFileName);
 
     if (isDirtyRef.current && activeFileName && activeFileName !== file.name) {
       // Autosave current active file content before switching
@@ -1192,6 +1259,7 @@ function App() {
 
     if (editorRef.current) {
       editorRef.current.setValue(file.content || '');
+      restoreViewState(file.name);
     }
 
     if (!openTabs.includes(file.name)) {
@@ -1259,7 +1327,7 @@ function App() {
     // Default language is C++. If no extension provided, assign C++
     const cleanTrimmed = trimmed.replace(/^(?:default|projects?)\//i, '');
     const lang = detectLanguage(cleanTrimmed);
-    const starter = defaultCode[lang] || defaultCode.cpp;
+    const starter = starterFor(cleanTrimmed);
     const norm = normalizeContent(starter);
     const hash = computeContentHash(norm);
     const effectiveUid = user?.uid || auth.currentUser?.uid || 'guest';
@@ -1410,6 +1478,7 @@ function App() {
     if (!fileName) return;
     const targetName = fileName;
     setFileToDelete(null);
+    forgetViewState(currentUid(), targetName);
 
     // 1. Instant optimistic UI update
     setProjectFiles(prev => prev.filter(f => f.name !== targetName));
@@ -1457,6 +1526,13 @@ function App() {
   // Rename file
   const handleRenameFile = async (oldName, newName) => {
     const lang = detectLanguage(newName);
+    renameViewState(currentUid(), oldName, newName);
+    try {
+      const renamed = renameCases(currentUid(), oldName, newName);
+      if (renamed) setTestCaseReload((n) => n + 1);
+    } catch (e) {
+      showToast(e.message);
+    }
     setProjectFiles(prev => prev.map(f => f.name === oldName ? { ...f, name: newName, language: lang } : f));
     setOpenTabs(prev => prev.map(t => t === oldName ? newName : t));
 
@@ -1879,6 +1955,58 @@ function App() {
     }
   }, [activeFileName, projectFiles, showToast]);
 
+  // Test Cases panel toggle (F10), like the TUI's case panel
+  const toggleTestCases = useCallback(() => {
+    setConsoleSize((size) => (size === 'collapsed' ? 'normal' : size));
+    setActiveConsoleTab((tab) => {
+      if (tab === 'tests') {
+        setTimeout(() => editorRef.current?.focus(), 0);
+        return 'console';
+      }
+      setTimeout(() => document.querySelector('.tc-panel')?.focus(), 0);
+      return 'tests';
+    });
+  }, []);
+
+  // Desktop (Electron) Run menu actions for test cases
+  useEffect(() => {
+    const native = window.quantumNative;
+    if (!native?.onMenuAction) return undefined;
+    const unsubscribe = native.onMenuAction((action) => {
+      if (action === 'toggle-test-cases') toggleTestCases();
+      else if (action === 'import-test-cases') setShowImportCases(true);
+      else if (action === 'run-test-cases') {
+        setConsoleSize((size) => (size === 'collapsed' ? 'normal' : size));
+        setActiveConsoleTab('tests');
+        setTestCaseRunRequest((n) => n + 1);
+      }
+    });
+    return typeof unsubscribe === 'function' ? unsubscribe : undefined;
+  }, [toggleTestCases]);
+
+  // Keep a record of each test run in local history
+  const handleSuiteFinished = useCallback(({ fileName, code, summary }) => {
+    const uid = user?.uid || auth.currentUser?.uid || 'guest';
+    recordLocalHistory(uid, 'default', {
+      filename: fileName,
+      language: detectLanguage(fileName),
+      code,
+      input: '',
+      output: summary,
+      contentHash: `${computeContentHash(normalizeContent(code))}:tests:${Date.now()}`,
+      changeSource: 'TEST_RUN',
+      status: 'test_run',
+      message: `Test cases: ${summary}`
+    });
+  }, [user]);
+
+  const handleImportCases = useCallback((count) => {
+    setTestCaseReload((n) => n + 1);
+    setConsoleSize((size) => (size === 'collapsed' ? 'normal' : size));
+    setActiveConsoleTab('tests');
+    showToast(`Imported ${count} test case${count === 1 ? '' : 's'} into ${activeFileName}`);
+  }, [activeFileName, showToast]);
+
   // Global Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -1902,6 +2030,16 @@ function App() {
         e.preventDefault();
         setIsSidebarVisible(prev => !prev);
       }
+      // F10 -> Toggle the Test Cases panel (the desktop app's Run menu handles F10 itself)
+      else if (e.key === 'F10' && !e.ctrlKey && !e.altKey && !e.metaKey && !window.quantumNative?.isDesktop) {
+        e.preventDefault();
+        toggleTestCases();
+      }
+      // Alt+I -> Import test cases from Markdown
+      else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'i' || e.key === 'I' || e.code === 'KeyI')) {
+        e.preventDefault();
+        setShowImportCases(true);
+      }
       // Esc -> Close modals
       else if (e.key === 'Escape') {
         setShowProfileMenu(false);
@@ -1917,12 +2055,13 @@ function App() {
         setShowNewFolderDialog(false);
         setRenamingFileName(null);
         setShowDebugModal(false);
+        setShowImportCases(false);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [saveCurrentFile, reopenClosedTab]);
+  }, [saveCurrentFile, reopenClosedTab, toggleTestCases]);
 
   // Explicit Continue as Guest Developer handler
   const handleContinueAsGuest = async () => {
@@ -2273,8 +2412,20 @@ function App() {
                     selectOnLineNumbers: true,
                     cursorSmoothCaretAnimation: 'on',
                     multiCursorModifier: 'alt',
-                    quickSuggestions: true,
+                    // Inline completion shows as ghost text (Tab accepts, Alt+] / Alt+[ cycle);
+                    // the suggestion list still opens with Ctrl+Space.
+                    quickSuggestions: false,
+                    inlineSuggest: { enabled: true, mode: 'prefix', showToolbar: 'onHover' },
                     acceptSuggestionOnEnter: 'on',
+                    // Auto-pairs and indentation, matching the TUI editor
+                    insertSpaces: true,
+                    detectIndentation: false,
+                    autoIndent: 'full',
+                    autoClosingBrackets: 'languageDefined',
+                    autoClosingQuotes: 'languageDefined',
+                    autoClosingOvertype: 'always',
+                    autoClosingDelete: 'always',
+                    autoSurround: 'languageDefined',
                     scrollbar: {
                       verticalScrollbarSize: 8,
                       horizontalScrollbarSize: 8
@@ -2313,6 +2464,24 @@ function App() {
             consoleHeight={consoleHeight}
             theme={theme}
             onOpenAiDebug={(targetMode) => handleRunAiAnalysis(targetMode || 'debug')}
+            testCaseState={testCaseState}
+            testCasesPanel={
+              <TestCasesPanel
+                uid={user?.uid || auth.currentUser?.uid || 'guest'}
+                sourceFile={activeFileName}
+                getCode={() => editorRef.current?.getValue() ?? codeRef.current}
+                backendUrl={BACKEND_URL}
+                projectFiles={projectFiles}
+                onOpenFile={openFile}
+                onRequestImport={() => setShowImportCases(true)}
+                onSuiteFinished={handleSuiteFinished}
+                onFocusEditor={() => editorRef.current?.focus()}
+                onStateChange={setTestCaseState}
+                showToast={showToast}
+                reloadToken={testCaseReload}
+                runRequest={testCaseRunRequest}
+              />
+            }
           />
         </div>
 
@@ -2439,6 +2608,18 @@ function App() {
       {/* Shortcuts Modal */}
       {showShortcuts && (
         <ShortcutsModal onClose={() => setShowShortcuts(false)} />
+      )}
+
+      {/* Import Test Cases from Markdown (Alt+I) */}
+      {showImportCases && (
+        <ImportCasesDialog
+          uid={user?.uid || auth.currentUser?.uid || 'guest'}
+          targetFile={activeFileName}
+          targetRunnable={isRunnableFile(activeFileName)}
+          projectFiles={projectFiles}
+          onClose={() => setShowImportCases(false)}
+          onImported={handleImportCases}
+        />
       )}
 
       {/* Unsaved Changes Tab Close Modal */}

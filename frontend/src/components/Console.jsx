@@ -18,7 +18,9 @@ export default function Console({
   setConsoleSize,
   consoleHeight,
   theme = 'light',
-  onOpenAiDebug
+  onOpenAiDebug,
+  testCasesPanel = null,
+  testCaseState = null
 }) {
   const [copiedStates, setCopiedStates] = useState({ input: false, output: false, errors: false });
 
@@ -95,6 +97,23 @@ export default function Console({
             <span>Errors</span>
             {error && <span className="error-dot" title="Errors present" />}
           </button>
+
+          {/* Test Cases Tab (ported from the TUI F10 panel) */}
+          {testCasesPanel && (
+            <button
+              className={`console-tab-item ${activeTab === 'tests' ? 'active' : ''}`}
+              onClick={() => setActiveTab('tests')}
+              title="Test Cases (F10)"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M9 11l3 3L22 4"/>
+                <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+              </svg>
+              <span>Test Cases</span>
+              {testCaseState?.count > 0 && <span className="tc-tab-count">{testCaseState.count}</span>}
+              {testCaseState?.running && <span className="tc-tab-running" title="Running test cases" />}
+            </button>
+          )}
         </div>
 
         {/* Console Action Controls */}
@@ -140,8 +159,15 @@ export default function Console({
         </div>
       </div>
 
+      {/* Kept mounted so a running suite survives tab switches */}
+      {testCasesPanel && (
+        <div className="tc-host" style={consoleSize !== 'collapsed' && activeTab === 'tests' ? undefined : { display: 'none' }}>
+          {testCasesPanel}
+        </div>
+      )}
+
       {/* Split Console Panes (Hidden when collapsed) */}
-      {consoleSize !== 'collapsed' && (
+      {consoleSize !== 'collapsed' && activeTab !== 'tests' && (
         <div className="console-panes-split">
           {/* Left Pane: STDIN (Input) */}
           <div className="console-pane-column">
@@ -231,6 +257,13 @@ export default function Console({
                 >
                   Explain Error
                 </button>
+              </div>
+            )}
+
+            {activeTab === 'errors' && error && output && (
+              <div className="console-diagnostic-note">
+                The program also wrote to STDOUT before it failed.{' '}
+                <button className="console-text-action-btn" onClick={() => setActiveTab('console')}>Show output</button>
               </div>
             )}
 
