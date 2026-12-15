@@ -92,7 +92,8 @@ jobs:
       - name: Use the placeholder Firebase config
         run: test -f frontend/src/firebase.js || cp scripts/ci/firebase.placeholder.js frontend/src/firebase.js
       - name: Bundle Node.js with the Windows app
-        run: node -e "require('node:fs').mkdirSync('bin', {recursive: true}); require('node:fs').copyFileSync(process.execPath, 'bin/node.exe')"
+        run: |
+          node -e "require('node:fs').mkdirSync('bin', {recursive: true}); require('node:fs').copyFileSync(process.execPath, 'bin/node.exe')"
       - name: Package the Windows app
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
