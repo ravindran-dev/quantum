@@ -1,0 +1,96 @@
+name: QuantumIDE CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tui:
+    name: Linux TUI (cargo test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo build --locked --manifest-path tui/Cargo.toml
+      - name: Test
+        run: cargo test --locked --manifest-path tui/Cargo.toml
+
+  web:
+    name: Web app and backend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix backend
+      - name: Use the placeholder Firebase config
+        run: test -f frontend/src/firebase.js || cp scripts/ci/firebase.placeholder.js frontend/src/firebase.js
+      - name: Build the web app
+        run: npm --prefix frontend run build
+      - name: Start the backend
+        env:
+          PORT: 5000
+          QUANTUM_DATA_DIR: ${{ runner.temp }}/quantum-data
+        run: |
+          mkdir -p "$QUANTUM_DATA_DIR"
+          (cd backend && nohup node server.js > "$RUNNER_TEMP/backend.log" 2>&1 &)
+          for _ in $(seq 1 30); do
+            if curl -fs http://127.0.0.1:5000/api/health; then exit 0; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/backend.log"
+          exit 1
+      - name: Unit and backend tests
+        env:
+          QUANTUM_BACKEND_URL: http://127.0.0.1:5000
+        run: node --test tests/test_tui_port.mjs tui/tests/ai.test.cjs
+      - name: Backend log
+        if: always()
+        run: cat "$RUNNER_TEMP/backend.log" || true
+
+  windows:
+    name: Windows desktop app (unpacked build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm ci --prefix frontend
+          npm ci --prefix backend
+      - name: Use the placeholder Firebase config
+        run: test -f frontend/src/firebase.js || cp scripts/ci/firebase.placeholder.js frontend/src/firebase.js
+      - name: Package the Windows app
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm run build:frontend
+          npx electron-builder --win dir --publish never
+          test -f dist-electron/win-unpacked/QuantumIDE.exe
+          test -f dist-electron/win-unpacked/resources/backend/server.js
