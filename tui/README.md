@@ -1,6 +1,16 @@
 # QuantumIDE TUI
 
+Install the standalone TUI on x86-64 or ARM64 Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ravindran-dev/quantum/main/tui/install.sh | sh
+```
+
+Run `~/.local/bin/quantumide ~/workspace` to open a folder or pass a filename to open it directly. Use `quantumide` if `~/.local/bin` is on your `PATH`.
+
 The native Linux terminal client works on a local directory. It remembers open tabs, the active file, and cursor positions for each workspace. It saves opens, file versions, runs, and test suite results as they happen in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Local History (**Alt+4**) lists the records from all sessions for files in the current workspace. Each save records the previous version. Select a version in Local History to load it into an editor buffer, then review it and save it to disk with **Ctrl+S**.
+
+### Install from source with a desktop launcher
 
 ```sh
 ./tui/install-dmon.sh
@@ -9,6 +19,8 @@ quantumide ~/workspace/main.cpp
 ```
 
 The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers. It opens Kitty in the Quantum repository. The original QuantumIDE logo appears in the header in a direct Kitty session, including workspaces with **ASCII glyphs** enabled. Other terminals use the text badge. Pass `--ascii` to use the text badge and ASCII glyphs for a launch. Theme colors use true color when the terminal advertises it, then 256 colors or basic ANSI colors.
+
+### Shortcuts
 
 | Keys | Action |
 | --- | --- |

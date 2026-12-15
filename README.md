@@ -8,6 +8,8 @@
 ![Monaco](https://img.shields.io/badge/Monaco_Editor-4.x-00599C)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
+On Linux, see the [one-command QuantumIDE TUI installation](tui/README.md).
+
 ---
 
 ## What is QuantumIDE?

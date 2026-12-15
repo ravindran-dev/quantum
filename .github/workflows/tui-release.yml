@@ -1,0 +1,78 @@
+name: QuantumIDE TUI release
+
+on:
+  push:
+    tags: ['tui-v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "${{ matrix.arch }}-unknown-linux-musl"
+      - name: Build and verify the standalone binary
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          target="$ARCH-unknown-linux-musl"
+          export "CC_${target//-/_}=musl-gcc"
+          linker="CARGO_TARGET_${target//-/_}_LINKER"
+          export "${linker^^}=musl-gcc"
+          cargo build --locked --release --target "$target" --manifest-path tui/Cargo.toml
+
+          mkdir dist
+          asset="quantumide-linux-$ARCH"
+          install -m 755 "tui/target/$target/release/quantumide-tui" "dist/$asset"
+          cd dist
+          if readelf -l "$asset" | grep -q INTERP; then
+            printf '%s\n' 'Expected a statically linked binary.' >&2
+            exit 1
+          fi
+          "./$asset" --help
+          sha256sum "$asset" > "$asset.sha256"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quantumide-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: quantumide-linux-*
+          merge-multiple: true
+          path: dist/
+      - name: Publish both Linux binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+            --title "QuantumIDE TUI ${GITHUB_REF_NAME#tui-v}" \
+            --notes 'Standalone QuantumIDE TUI for x86-64 and ARM64 Linux. See tui/README.md for installation.' \
+            dist/quantumide-linux-{x86_64,aarch64}{,.sha256}
