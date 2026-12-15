@@ -21,7 +21,9 @@ process.on('unhandledRejection', (reason) => {
 
 // Middleware
 app.use(cors());
-app.use(bodyParser.json());
+const jsonParser = bodyParser.json();
+// Test suites carry up to 64 cases of 256 KiB each, so their route parses its own larger body.
+app.use((req, res, next) => (req.path === '/api/test-cases/run' ? next() : jsonParser(req, res, next)));
 
 // Health & Cloud Connectivity Status API
 function getHealthPayload() {
@@ -320,10 +322,11 @@ function runProcess(command, args, options = {}) {
       });
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timeout);
       resolve({
         code,
+        signal: signal || null,
         stdout,
         stderr,
         timedOut,
@@ -1898,7 +1901,7 @@ async function compileCpp(code, input, workspaceFilePath = null) {
     return {
       success: false,
       output: execResult.stdout || '',
-      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`,
+      error: `Runtime Error:\n${execResult.stderr || describeExit(execResult)}`,
       stdout: execResult.stdout || '',
       stderr: execResult.stderr || '',
       exitCode: execResult.code !== null && execResult.code !== undefined ? execResult.code : 1
@@ -1944,7 +1947,7 @@ async function runPython(code, input, workspaceFilePath = null) {
     return {
       success: false,
       output: execResult.stdout || '',
-      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`,
+      error: `Runtime Error:\n${execResult.stderr || describeExit(execResult)}`,
       stdout: execResult.stdout || '',
       stderr: execResult.stderr || '',
       exitCode: execResult.code !== null && execResult.code !== undefined ? execResult.code : 1
@@ -2048,7 +2051,7 @@ async function compileJava(code, input, workspaceFilePath = null) {
     return {
       success: false,
       output: execResult.stdout || '',
-      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`,
+      error: `Runtime Error:\n${execResult.stderr || describeExit(execResult)}`,
       stdout: execResult.stdout || '',
       stderr: execResult.stderr || '',
       exitCode: execResult.code !== null && execResult.code !== undefined ? execResult.code : 1
@@ -2094,7 +2097,7 @@ async function runJavascript(code, input, workspaceFilePath = null) {
     return {
       success: false,
       output: execResult.stdout || '',
-      error: `Runtime Error:\n${execResult.stderr || 'Program exited with non-zero status code.'}`,
+      error: `Runtime Error:\n${execResult.stderr || describeExit(execResult)}`,
       stdout: execResult.stdout || '',
       stderr: execResult.stderr || '',
       exitCode: execResult.code !== null && execResult.code !== undefined ? execResult.code : 1
@@ -2108,6 +2111,252 @@ async function runJavascript(code, input, workspaceFilePath = null) {
     stderr: execResult.stderr || '',
     exitCode: 0
   };
+}
+
+// ---------------------------------------------------------------------------
+// Test case suites (ported from the QuantumIDE TUI, tui/src/jobs.rs run_suite)
+// Compiles C++ or Java once, then runs up to four cases in parallel, each in its
+// own working directory with a five-second timeout and a 256 KiB stdout limit.
+// Progress streams back as newline-delimited JSON so the panel updates per case.
+// ---------------------------------------------------------------------------
+const os = require('os');
+const SUITE_MAX_CASES = 64;
+const SUITE_FIELD_LIMIT = 256 * 1024;
+const SUITE_CASE_TIMEOUT_MS = 5000;
+const SUITE_BUILD_TIMEOUT_MS = 60000;
+const SUITE_OUTPUT_LIMIT = 256 * 1024;
+const SUITE_WORKERS = Math.max(1, Math.min(4, (os.availableParallelism ? os.availableParallelism() : os.cpus().length) || 1));
+const suiteJsonParser = bodyParser.json({ limit: '40mb' });
+
+function killProcessTree(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (isWindows && child.pid) {
+    try { spawn('taskkill', ['/pid', child.pid.toString(), '/T', '/F'], { windowsHide: true }); } catch (_) {}
+  }
+  try { child.kill('SIGKILL'); } catch (_) {}
+}
+
+function runSuiteProcess(command, args, { cwd, input = '', timeoutMs, stdoutLimit = SUITE_OUTPUT_LIMIT, control }) {
+  return new Promise((resolve) => {
+    const stdout = [];
+    const stderr = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let truncated = false;
+    let timedOut = false;
+    let settled = false;
+    let child;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      control.children.delete(child);
+      resolve({
+        stdout: Buffer.concat(stdout).toString('utf8'),
+        stderr: Buffer.concat(stderr).toString('utf8'),
+        truncated,
+        timedOut,
+        stopped: control.stopped,
+        ...result
+      });
+    };
+    try {
+      child = spawn(command, args, { cwd, shell: false, windowsHide: true });
+    } catch (error) {
+      resolve({ code: -1, signal: null, stdout: '', stderr: error.message, truncated, timedOut, stopped: control.stopped, spawnError: true });
+      return;
+    }
+    control.children.add(child);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      if (truncated) return;
+      if (stdoutBytes + chunk.length > stdoutLimit) {
+        stdout.push(chunk.subarray(0, stdoutLimit - stdoutBytes));
+        stdoutBytes = stdoutLimit;
+        truncated = true;
+        killProcessTree(child);
+        return;
+      }
+      stdout.push(chunk);
+      stdoutBytes += chunk.length;
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderrBytes >= SUITE_OUTPUT_LIMIT) return;
+      const part = chunk.subarray(0, SUITE_OUTPUT_LIMIT - stderrBytes);
+      stderr.push(part);
+      stderrBytes += part.length;
+    });
+    child.on('error', (error) => {
+      stderr.push(Buffer.from(error.message));
+      finish({ code: -1, signal: null, spawnError: true });
+    });
+    child.on('close', (code, signal) => finish({ code, signal: signal || null, spawnError: false }));
+    child.stdin.on('error', () => {});
+    try {
+      if (input) child.stdin.write(input);
+      child.stdin.end();
+    } catch (_) {}
+  });
+}
+
+function detectJavaClassName(code) {
+  const publicClass = code.match(/public\s+(?:final\s+|abstract\s+)?class\s+(\w+)/);
+  if (publicClass) return publicClass[1];
+  const mainClass = code.match(/class\s+(\w+)[^{]*\{[\s\S]*?static\s+void\s+main/);
+  if (mainClass) return mainClass[1];
+  const anyClass = code.match(/class\s+(\w+)/);
+  return anyClass ? anyClass[1] : 'Main';
+}
+
+// Prepares a runnable program in buildDir. Returns { program } or { buildError }.
+async function prepareSuiteProgram(language, code, buildDir, control, onCompiling) {
+  const build = async (command, args) => {
+    onCompiling();
+    const result = await runSuiteProcess(command, args, { cwd: buildDir, timeoutMs: SUITE_BUILD_TIMEOUT_MS, stdoutLimit: SUITE_OUTPUT_LIMIT, control });
+    const log = result.stdout + (result.stdout && result.stderr && !result.stdout.endsWith('\n') ? '\n' : '') + result.stderr;
+    if (result.stopped) return { log, stopped: true };
+    if (result.timedOut) return { log, buildError: 'Compilation timed out after 60 seconds' };
+    if (result.spawnError) return { log, buildError: `Could not start ${command}. Check that it is installed and on PATH.` };
+    if (result.code !== 0) return { log, buildError: `Compiler exited with ${result.signal ? `signal ${result.signal}` : `status ${result.code}`}` };
+    return { log };
+  };
+
+  switch (language) {
+    case 'cpp': {
+      if (!CPP_COMPILER) return { buildError: 'No C++ compiler executable was found in PATH. Install g++ (recommended) or clang++, or set CPP_COMPILER.' };
+      const source = path.join(buildDir, 'main.cpp');
+      const binary = path.join(buildDir, `program${CPP_EXEC_EXT}`);
+      fs.writeFileSync(source, code);
+      const result = await build(CPP_COMPILER, [source, '-std=c++17', '-pipe', '-w', '-O0', `-I${cppCacheDir}`, '-o', binary]);
+      return result.buildError || result.stopped ? result : { ...result, program: { command: binary, args: [] } };
+    }
+    case 'java': {
+      const className = detectJavaClassName(code);
+      const source = path.join(buildDir, `${className}.java`);
+      fs.writeFileSync(source, code);
+      const result = await build('javac', ['-d', buildDir, source]);
+      return result.buildError || result.stopped ? result : { ...result, program: { command: 'java', args: ['-cp', buildDir, className] } };
+    }
+    case 'python': {
+      const script = path.join(buildDir, 'main.py');
+      fs.writeFileSync(script, code);
+      return { program: { command: PYTHON_CMD, args: [script] } };
+    }
+    case 'javascript':
+    case 'js':
+    case 'node': {
+      const script = path.join(buildDir, 'main.js');
+      fs.writeFileSync(script, code);
+      return { program: { command: process.execPath || 'node', args: [script] } };
+    }
+    default:
+      return { buildError: `Unsupported language "${language}". Test cases run C++, Python, Java and JavaScript.` };
+  }
+}
+
+function removeDirLater(dir, attempt = 0) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (_) {
+    // Windows can keep a killed program's files locked for a moment.
+    if (attempt < 5) setTimeout(() => removeDirLater(dir, attempt + 1), 500);
+  }
+}
+
+app.post('/api/test-cases/run', suiteJsonParser, async (req, res) => {
+  const { code, language, cases } = req.body || {};
+  if (typeof code !== 'string' || typeof language !== 'string' || !Array.isArray(cases) || cases.length === 0) {
+    return res.status(400).json({ error: 'Code, language and at least one test case are required' });
+  }
+  if (cases.length > SUITE_MAX_CASES) {
+    return res.status(400).json({ error: `A suite can run at most ${SUITE_MAX_CASES} cases` });
+  }
+  const suite = [];
+  for (const testCase of cases) {
+    const input = typeof testCase?.input === 'string' ? testCase.input : '';
+    if (Buffer.byteLength(input) > SUITE_FIELD_LIMIT) {
+      return res.status(400).json({ error: 'A test case input exceeds 256 KiB' });
+    }
+    suite.push({ id: testCase.id, input });
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (res.flushHeaders) res.flushHeaders();
+  const send = (event) => {
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`);
+  };
+
+  const control = { stopped: false, children: new Set() };
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      control.stopped = true;
+      for (const child of control.children) killProcessTree(child);
+    }
+  });
+
+  let buildDir;
+  try {
+    buildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quantum-suite-'));
+    const prepared = await prepareSuiteProgram(language.toLowerCase(), code, buildDir, control, () => send({ type: 'compiling' }));
+    if (prepared.log) send({ type: 'buildLog', log: prepared.log });
+    if (control.stopped || prepared.stopped) {
+      send({ type: 'finished', finish: 'stopped' });
+    } else if (prepared.buildError) {
+      send({ type: 'finished', finish: 'build_failed', error: prepared.buildError });
+    } else {
+      send({ type: 'running' });
+      let next = 0;
+      const worker = async () => {
+        while (!control.stopped && next < suite.length) {
+          const testCase = suite[next++];
+          const cwd = fs.mkdtempSync(path.join(buildDir, 'case-'));
+          const started = Date.now();
+          const outcome = await runSuiteProcess(prepared.program.command, prepared.program.args, {
+            cwd,
+            input: testCase.input,
+            timeoutMs: SUITE_CASE_TIMEOUT_MS,
+            control
+          });
+          send({
+            type: 'case',
+            id: testCase.id,
+            result: {
+              exitCode: outcome.code,
+              signal: outcome.signal,
+              timedOut: outcome.timedOut,
+              truncated: outcome.truncated,
+              stopped: outcome.stopped,
+              spawnError: !!outcome.spawnError,
+              stdout: outcome.stdout,
+              stderr: outcome.stderr,
+              elapsedMs: Date.now() - started
+            }
+          });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(SUITE_WORKERS, suite.length) }, worker));
+      send({ type: 'finished', finish: control.stopped ? 'stopped' : 'completed' });
+    }
+  } catch (error) {
+    send({ type: 'finished', finish: 'build_failed', error: error.message });
+  } finally {
+    if (buildDir) removeDirLater(buildDir);
+    if (!res.writableEnded) res.end();
+  }
+});
+
+// Describes a failed run when the program wrote nothing to stderr (matches the TUI diagnostics pane)
+function describeExit(result) {
+  if (result.spawnError) return 'The program could not be started.';
+  if (result.signal) return `Process was terminated by signal ${result.signal}.`;
+  if (result.code !== null && result.code !== undefined) return `Process exited with status ${result.code}.`;
+  return 'Run failed without a diagnostic message.';
 }
 
 // Cleanup helper
