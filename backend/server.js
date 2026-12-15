@@ -2172,12 +2172,13 @@ function runSuiteProcess(command, args, { cwd, input = '', timeoutMs, stdoutLimi
       killProcessTree(child);
     }, timeoutMs);
     child.stdout.on('data', (chunk) => {
+      // Past the limit, keep draining without storing so the program can finish
+      // (like the TUI). A program that never stops writing still hits the timeout.
       if (truncated) return;
       if (stdoutBytes + chunk.length > stdoutLimit) {
         stdout.push(chunk.subarray(0, stdoutLimit - stdoutBytes));
         stdoutBytes = stdoutLimit;
         truncated = true;
-        killProcessTree(child);
         return;
       }
       stdout.push(chunk);

@@ -165,3 +165,19 @@ test('runSuite streams events from the backend test runner', { skip: !process.en
   assert.deepEqual(verdicts, { 1: 'passed', 2: 'wrong_answer' });
   assert.equal(events.at(-1).finish, 'completed');
 });
+
+test('runSuite reports Output Limit when a program writes past 256 KiB and exits', { skip: !process.env.QUANTUM_BACKEND_URL }, async () => {
+  const { runSuite, verdictFor } = await import('../frontend/src/utils/testCases.js');
+  const cases = [{ id: 1, name: 'big', input: '', expected: 'x', exact: false }];
+  const events = [];
+  await runSuite({
+    backendUrl: process.env.QUANTUM_BACKEND_URL,
+    code: 'import sys\nsys.stdout.write("x" * 400000)\n',
+    language: 'python',
+    cases,
+    onEvent: (event) => events.push(event)
+  });
+  const caseEvent = events.find((e) => e.type === 'case');
+  assert.equal(verdictFor(cases[0], caseEvent.result).verdict, 'output_limit');
+  assert.equal(caseEvent.result.stdout.length, 256 * 1024);
+});
