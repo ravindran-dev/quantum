@@ -1968,21 +1968,35 @@ function App() {
     });
   }, []);
 
-  // Desktop (Electron) Run menu actions for test cases
+  // Desktop (Electron) application menu actions. The handler reads the latest
+  // callbacks through a ref so it never runs a stale save or run.
+  const menuActionRef = useRef(null);
+  // When the page's own Ctrl+S / Ctrl+Enter handler already acted on a key
+  // press, ignore the matching menu accelerator so nothing runs twice.
+  const pageShortcutRef = useRef({ action: null, at: 0 });
+  const handledByPage = (action) =>
+    pageShortcutRef.current.action === action && Date.now() - pageShortcutRef.current.at < 300;
+  menuActionRef.current = (action) => {
+    if (action === 'new-file') setShowNewFileDialog(true);
+    else if (action === 'open-file') document.getElementById('sidebar-file-upload-input')?.click();
+    else if (action === 'save-file') { if (!handledByPage('save-file')) saveCurrentFile(); }
+    else if (action === 'run-code') { if (!handledByPage('run-code')) handleRun(); }
+    else if (action === 'show-shortcuts') setShowShortcuts(true);
+    else if (action === 'show-about') setShowAboutModal(true);
+    else if (action === 'toggle-test-cases') toggleTestCases();
+    else if (action === 'import-test-cases') setShowImportCases(true);
+    else if (action === 'run-test-cases') {
+      setConsoleSize((size) => (size === 'collapsed' ? 'normal' : size));
+      setActiveConsoleTab('tests');
+      setTestCaseRunRequest((n) => n + 1);
+    }
+  };
   useEffect(() => {
     const native = window.quantumNative;
     if (!native?.onMenuAction) return undefined;
-    const unsubscribe = native.onMenuAction((action) => {
-      if (action === 'toggle-test-cases') toggleTestCases();
-      else if (action === 'import-test-cases') setShowImportCases(true);
-      else if (action === 'run-test-cases') {
-        setConsoleSize((size) => (size === 'collapsed' ? 'normal' : size));
-        setActiveConsoleTab('tests');
-        setTestCaseRunRequest((n) => n + 1);
-      }
-    });
+    const unsubscribe = native.onMenuAction((action) => menuActionRef.current?.(action));
     return typeof unsubscribe === 'function' ? unsubscribe : undefined;
-  }, [toggleTestCases]);
+  }, []);
 
   // Keep a record of each test run in local history
   const handleSuiteFinished = useCallback(({ fileName, code, summary }) => {
@@ -2013,11 +2027,13 @@ function App() {
       // Ctrl+S / Cmd+S -> Save
       if ((e.ctrlKey || e.metaKey) && e.key === 's') {
         e.preventDefault();
+        pageShortcutRef.current = { action: 'save-file', at: Date.now() };
         saveCurrentFile();
       }
       // Ctrl+Enter / Cmd+Enter -> Run
       else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
+        pageShortcutRef.current = { action: 'run-code', at: Date.now() };
         handleRun();
       }
       // Ctrl+Shift+T -> Reopen closed tab
@@ -2044,17 +2060,13 @@ function App() {
       else if (e.key === 'Escape') {
         setShowProfileMenu(false);
         setShowAuthModal(false);
-        setShowChangePasswordModal(false);
-        
         setShowSettings(false);
         setShowShortcuts(false);
-        setShowHelp(false);
-        setShowAbout(false);
+        setShowAboutModal(false);
         setShowHistoryModal(false);
         setShowNewFileDialog(false);
         setShowNewFolderDialog(false);
         setRenamingFileName(null);
-        setShowDebugModal(false);
         setShowImportCases(false);
       }
     };
@@ -2171,7 +2183,7 @@ function App() {
         onNewFile={() => setShowNewFileDialog(true)}
         onOpenFile={() => document.getElementById('sidebar-file-upload-input')?.click()}
         onSaveFile={saveCurrentFile}
-        onCloseCurrentTab={() => activeFileName && handleCloseTab(activeFileName)}
+        onCloseCurrentTab={() => activeFileName && requestCloseTab(activeFileName)}
         onToggleConsole={() => {
           setConsoleSize(prev => prev === 'collapsed' ? 'normal' : 'collapsed');
         }}
