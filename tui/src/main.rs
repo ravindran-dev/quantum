@@ -138,6 +138,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_owned()
     };
     let mut app = App::new(workspace::Workspace::new(root)?);
+    let theme_path = design::DmonTheme::path();
+    if let Some(path) = &theme_path {
+        design::DmonTheme::refresh(path, &mut app.dmon_theme);
+    }
     if ascii_requested {
         app.ws.state.ascii = true;
     }
@@ -246,6 +250,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.tick();
         if session_checked.elapsed() >= Duration::from_secs(1) {
             session_checked = Instant::now();
+            if let Some(path) = &theme_path {
+                design::DmonTheme::refresh(path, &mut app.dmon_theme);
+            }
             if let Err(error) = app.checkpoint_session() {
                 app.tell(
                     format!("Could not save the workspace session. {error}"),

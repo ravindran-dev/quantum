@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub fn render(f: &mut Frame, app: &mut App) {
     let all = f.area();
-    let d = Design::new(app.ws.state.ascii);
+    let d = Design::with_dmon(app.ws.state.ascii, app.dmon_theme.as_ref());
     app.hits = Hitboxes::default();
     f.render_widget(Block::default().style(d.base()), all);
     if all.width < 60 || all.height < 18 {
@@ -147,11 +147,11 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
         spinner[app.frame % spinner.len()]
     };
     let (glyph, phase, color) = match app.phase() {
-        Phase::Ready => (d.glyph("●", "*"), "Ready", d.blue),
-        Phase::Compiling => (spin, "Compiling", d.blue),
-        Phase::Running => (spin, "Running", d.blue),
-        Phase::Analyzing => (spin, "Analyzing", d.blue),
-        Phase::Completed => (d.glyph("✓", "+"), "Completed", d.blue),
+        Phase::Ready => (d.glyph("●", "*"), "Ready", d.accent),
+        Phase::Compiling => (spin, "Compiling", d.accent),
+        Phase::Running => (spin, "Running", d.accent),
+        Phase::Analyzing => (spin, "Analyzing", d.accent),
+        Phase::Completed => (d.glyph("✓", "+"), "Completed", d.accent),
         Phase::Failed => ("!", "Failed", d.error),
         Phase::Stopped => (d.glyph("■", "-"), "Stopped", d.warning),
     };
@@ -213,8 +213,8 @@ fn header_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
         Span::styled(
             " Q ",
             Style::default()
-                .fg(d.bg)
-                .bg(d.blue)
+                .fg(d.on_accent)
+                .bg(d.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         name("  QuantumIDE"),
@@ -265,18 +265,18 @@ fn navigation(f: &mut Frame, r: Rect, app: &mut App, d: &Design, labels: bool) {
         } else {
             d.panel()
         };
-        let icon_color = if active { d.blue } else { d.muted };
+        let icon_color = if active { d.accent } else { d.muted };
         let text_color = if active { d.text } else { d.secondary };
         let marker = if active { d.glyph("▎", "|") } else { " " };
         let line = if labels {
             Line::from(vec![
-                line_box(marker, d.blue),
+                line_box(marker, d.accent),
                 line_box(format!(" {}  ", d.glyph(icon, fallback)), icon_color),
                 line_box(*label, text_color),
             ])
         } else {
             Line::from(vec![
-                line_box(marker, d.blue),
+                line_box(marker, d.accent),
                 line_box(d.glyph(icon, fallback), icon_color),
             ])
         };
@@ -398,7 +398,7 @@ fn explorer(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             line_box(format!(" {}", d.glyph("│ ", "| ").repeat(depth)), d.border),
             line_box(
                 format!("{glyph} {icon:>2} "),
-                if selected || open { d.blue } else { d.muted },
+                if selected || open { d.accent } else { d.muted },
             ),
             line_box(
                 name,
@@ -408,7 +408,7 @@ fn explorer(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
                     d.secondary
                 },
             ),
-            line_box(if dirty { d.glyph(" ●", " *") } else { "" }, d.blue),
+            line_box(if dirty { d.glyph(" ●", " *") } else { "" }, d.accent),
         ]);
         f.render_widget(
             Paragraph::new(line).style(style),
@@ -489,11 +489,11 @@ fn editor_tabs(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         let pad = room.saturating_sub(UnicodeWidthStr::width(name.as_str()));
         let title = Line::from(vec![
             Span::raw(" "),
-            line_box(icon, if active { d.blue } else { d.muted }),
+            line_box(icon, if active { d.accent } else { d.muted }),
             line_box(name, if active { d.text } else { d.secondary }),
             Span::raw(" ".repeat(pad)),
             Span::raw(" "),
-            line_box(if doc.dirty { d.glyph("•", "*") } else { " " }, d.blue),
+            line_box(if doc.dirty { d.glyph("•", "*") } else { " " }, d.accent),
             Span::raw(" "),
             line_box(
                 d.glyph("× ", "x "),
@@ -504,7 +504,7 @@ fn editor_tabs(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         if active {
             f.render_widget(
                 Paragraph::new(d.glyph("━", "=").repeat(usize::from(width)))
-                    .style(d.panel().fg(d.blue)),
+                    .style(d.panel().fg(d.accent)),
                 Rect::new(tab.x, tab.y + 1, tab.width, 1),
             );
         }
@@ -559,7 +559,7 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     if count == 0 {
         let y = code.y + code.height.saturating_sub(5) / 2;
         let message = vec![
-            Line::from(line_box("QuantumIDE", d.blue)),
+            Line::from(line_box("QuantumIDE", d.accent)),
             Line::from(""),
             Line::from("Open a workspace file to start editing"),
             Line::from(line_box("Ctrl+P  Quick Open     F1  Commands", d.secondary)),
@@ -614,7 +614,7 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         let number = if has_error {
             d.error
         } else if is_line {
-            d.blue
+            d.accent
         } else {
             d.muted
         };
@@ -651,14 +651,16 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             let cursor = focus && !insert_cursor && mark == doc.cursor;
             let style = Style::default()
                 .fg(if cursor {
-                    d.bg
+                    d.on_accent
+                } else if selected {
+                    d.text
                 } else if has_error && bg == d.bg && !selected {
                     d.error
                 } else {
                     styles[byte]
                 })
                 .bg(if cursor {
-                    d.blue
+                    d.accent
                 } else if selected {
                     d.selection
                 } else {
@@ -695,7 +697,7 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             spans.push(line_box(clip(&hint, width - shown), d.muted));
         }
         if focus && !insert_cursor && is_line && doc.cursor.byte == line.len() && shown < width {
-            spans.push(Span::styled(" ", Style::default().bg(d.blue)));
+            spans.push(Span::styled(" ", Style::default().bg(d.accent)));
         }
         f.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(bg).fg(d.text)),
@@ -723,7 +725,7 @@ fn syntax(line: &str, lang: Language, d: &Design) -> Vec<Color> {
         if c == '#' && first && lang == Language::Cpp {
             colors[start..].fill(d.secondary);
             if let Some(a) = line.find('<') {
-                colors[a..].fill(d.blue);
+                colors[a..].fill(d.accent);
             }
             break;
         }
@@ -738,7 +740,7 @@ fn syntax(line: &str, lang: Language, d: &Design) -> Vec<Color> {
                 }
                 escaped = ch == '\\' && !escaped;
             }
-            colors[start..end].fill(d.secondary);
+            colors[start..end].fill(d.string);
             continue;
         }
         if c.is_alphabetic() || c == '_' || c.is_ascii_digit() {
@@ -752,7 +754,7 @@ fn syntax(line: &str, lang: Language, d: &Design) -> Vec<Color> {
             }
             let word = &line[start..end];
             if KEYWORDS.contains(&word) || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                colors[start..end].fill(d.blue);
+                colors[start..end].fill(d.accent);
             }
         }
     }
@@ -878,7 +880,7 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     ]);
     f.render_widget(Paragraph::new(tabs_line).style(d.panel()), tabs);
     app.hits.console_tabs = tabs;
-    let label = |s| Span::styled(s, Style::default().fg(d.blue).add_modifier(Modifier::BOLD));
+    let label = |s| Span::styled(s, Style::default().fg(d.accent).add_modifier(Modifier::BOLD));
     let output = if app.console.errors && app.focus != Focus::Input {
         body
     } else {
@@ -1384,8 +1386,8 @@ fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
     let mut text = vec![Span::styled(
         mode,
         Style::default()
-            .bg(d.blue)
-            .fg(d.bg)
+            .bg(d.accent)
+            .fg(d.on_accent)
             .add_modifier(Modifier::BOLD),
     )];
     if let Some(doc) = app.doc() {
@@ -1422,7 +1424,7 @@ fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
         };
         text.extend([
             divider(d),
-            line_box(save, if doc.dirty { d.warning } else { d.blue }),
+            line_box(save, if doc.dirty { d.warning } else { d.accent }),
         ]);
     } else {
         text.extend([divider(d), line_box("Ctrl+P  Quick Open", d.secondary)]);
@@ -1536,7 +1538,7 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             let mut turn_lines = vec![
                 Line::default(),
                 Line::from(vec![
-                    line_box("  You", d.blue),
+                    line_box("  You", d.accent),
                     line_box(
                         turn.file
                             .as_ref()
@@ -1604,16 +1606,16 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         1,
     );
     let (detail, color) = if app.pending_ai_edit.is_some() {
-        (" Saving AI changes…".into(), d.blue)
+        (" Saving AI changes…".into(), d.accent)
     } else if app.ai_busy() {
-        (" F6 Cancel response  ·  Esc Close".into(), d.blue)
+        (" F6 Cancel response  ·  Esc Close".into(), d.accent)
     } else if let Some((message, true, _)) = app.notice.as_ref().filter(|_| focused) {
         (format!(" {message}"), d.error)
     } else if let Some(edit) = &app.ai.saved_edit {
         app.hits.ai_review = status;
         (
             format!(" Ctrl+R View saved changes  ({})", edit.edits.len()),
-            d.blue,
+            d.accent,
         )
     } else if let Some((message, _, _)) = app.notice.as_ref().filter(|_| focused) {
         (format!(" {message}"), d.secondary)
@@ -1686,7 +1688,7 @@ fn append_chat_reply<'a>(
         }
     }
     let message = match turn.reply {
-        Reply::Complete if turn.saved => Some(("  Saved to disk.".into(), d.blue)),
+        Reply::Complete if turn.saved => Some(("  Saved to disk.".into(), d.accent)),
         Reply::Waiting => Some((
             format!(
                 "  {}{}",
@@ -1697,7 +1699,7 @@ fn append_chat_reply<'a>(
                 },
                 ".".repeat(frame % 4)
             ),
-            d.blue,
+            d.accent,
         )),
         Reply::Stopped => Some(("  Response canceled.".into(), d.secondary)),
         Reply::Failed if turn.notice.is_empty() => Some(("  No reply received.".into(), d.error)),
@@ -1806,9 +1808,9 @@ fn ai_review(f: &mut Frame, area: Rect, app: &mut App, d: &Design) {
     for edit in &proposal.edits {
         lines.push(Line::from(line_box(
             format!("  @@ Line {} @@", edit.line),
-            d.blue,
+            d.accent,
         )));
-        for (text, mark, color) in [(&edit.search, '-', d.error), (&edit.replace, '+', d.blue)] {
+        for (text, mark, color) in [(&edit.search, '-', d.error), (&edit.replace, '+', d.accent)] {
             if text.is_empty() {
                 continue;
             }
@@ -2117,7 +2119,7 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
                     } else {
                         " > "
                     },
-                    d.blue,
+                    d.accent,
                 ),
                 if visible.is_empty() {
                     line_box(prompt, d.muted)

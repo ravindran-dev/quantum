@@ -1,6 +1,7 @@
 use crate::{
     ai::{Chat, ChatMode, EditReply, Message, Proposal, Reply, Turn, PROMPTS},
     completion::{self, Completion},
+    design::DmonTheme,
     diagnostics::ErrorLines,
     editor::{Document, Language, Position, SaveSnapshot, TAB_SIZE},
     history::RunSnapshot,
@@ -327,6 +328,7 @@ impl Console {
 }
 pub struct App {
     pub ws: Workspace,
+    pub dmon_theme: Option<DmonTheme>,
     saved_session: Option<Session>,
     pub docs: Vec<Document>,
     pub current: usize,
@@ -413,6 +415,7 @@ impl App {
     pub fn new(ws: Workspace) -> Self {
         Self {
             ws,
+            dmon_theme: None,
             saved_session: None,
             docs: vec![],
             current: 0,
