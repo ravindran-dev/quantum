@@ -370,7 +370,7 @@ fn suite_results(
         match job.rx.recv_timeout(Duration::from_secs(12)).unwrap() {
             jobs::SuiteUpdate::Compiling => compiles += 1,
             jobs::SuiteUpdate::BuildLog(text) => log.push_str(&text),
-            jobs::SuiteUpdate::Running => {}
+            jobs::SuiteUpdate::Running | jobs::SuiteUpdate::Diagnostics(_) => {}
             jobs::SuiteUpdate::Case(result) => results.push(result),
             jobs::SuiteUpdate::Finished(finish) => return (compiles, log, results, finish),
         }
@@ -705,6 +705,52 @@ fn wait_for_run(app: &mut App) {
 }
 
 #[test]
+fn live_checks_mark_the_unsaved_buffer_without_running_it() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.py");
+    let other = temp.path().join("other.py");
+    let saved = "print('saved')\n";
+    fs::write(&file, saved).unwrap();
+    fs::write(&other, saved).unwrap();
+    let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
+    app.open(&file);
+    app.doc_mut()
+        .unwrap()
+        .replace_all("value = 1\nif :\n    pass\n");
+    let wait_for_check = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !app.doc().unwrap().diagnostics_current {
+            assert!(Instant::now() < deadline, "live check did not finish");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for_check(&mut app);
+    assert_eq!(app.doc().unwrap().error_lines, [1].into());
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+    assert!(app.console.outcome.is_none());
+
+    app.open(&other);
+    assert!(app.doc().unwrap().error_lines.is_empty());
+    app.open(&file);
+    assert_eq!(app.doc().unwrap().error_lines, [1].into());
+    app.doc_mut()
+        .unwrap()
+        .replace_all("from pathlib import Path\nPath('executed').touch()\n");
+    assert!(app.doc().unwrap().error_lines.is_empty());
+    wait_for_check(&mut app);
+    assert!(app.doc().unwrap().error_lines.is_empty());
+    assert!(!temp.path().join("executed").exists());
+}
+
+#[test]
 fn failed_compile_opens_the_first_diagnostic_in_a_narrow_terminal() {
     if !std::process::Command::new("g++")
         .arg("--version")
@@ -731,7 +777,18 @@ fn failed_compile_opens_the_first_diagnostic_in_a_narrow_terminal() {
     wait_for_run(&mut app);
     assert!(app.console.failed());
     assert!(app.focus == Focus::Editor);
+    assert_eq!(app.doc().unwrap().error_lines, [0].into());
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let palette = crate::design::Design::new(app.ws.state.ascii);
+    let editor = app.hits.editor;
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(editor.x, editor.y)].symbol(), "!");
+    assert_eq!(buffer[(editor.x, editor.y)].fg, palette.error);
+    assert_eq!(
+        buffer[(editor.x + app.hits.gutter + 1, editor.y)].bg,
+        palette.error_line
+    );
+    assert_ne!(buffer[(editor.x, editor.y + 1)].symbol(), "!");
     let visible_diagnostics = |terminal: &Terminal<TestBackend>, app: &App| {
         let buffer = terminal.backend().buffer();
         let output = app.hits.output;
@@ -753,6 +810,38 @@ fn failed_compile_opens_the_first_diagnostic_in_a_narrow_terminal() {
     key(&mut app, KeyCode::F(4), KeyModifiers::NONE);
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     assert!(app.hits.output.is_empty());
+}
+
+#[test]
+fn test_case_runtime_error_highlights_its_source_line() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("main.py");
+    fs::write(&file, "value = 0\nprint(21 / value)\n").unwrap();
+    let mut ws = Workspace::new(temp.path().into()).unwrap();
+    ws.cases = CaseStore::new(temp.path().join("cases.json"));
+    ws.cases
+        .save(&file, &[], vec![sample_case(1, "", "")])
+        .unwrap();
+    let mut app = App::new(ws);
+    app.open(&file);
+    key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(app.cases.running());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.cases.running() {
+        assert!(Instant::now() < deadline, "test run did not finish");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.doc().unwrap().error_lines, [1].into());
+    assert_eq!(app.cases.results[&1].verdict, Verdict::RuntimeError);
 }
 
 #[test]

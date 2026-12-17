@@ -4,6 +4,7 @@ mod boilerplate;
 mod case_import;
 mod completion;
 mod design;
+mod diagnostics;
 mod editor;
 mod history;
 mod jobs;

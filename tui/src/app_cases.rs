@@ -404,8 +404,10 @@ impl App {
             input: String::new(),
             language: doc.language(),
         };
-        if let Err(error) = self.cases.run(request, mode) {
-            self.tell(error, false);
+        let revision = doc.revision;
+        match self.cases.run(request, mode) {
+            Ok(()) => self.test_revision = Some(revision),
+            Err(error) => self.tell(error, false),
         }
     }
 

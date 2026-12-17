@@ -1,6 +1,8 @@
+use crate::diagnostics::ErrorLines;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -8,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 pub const TAB_SIZE: usize = 4;
 const MAX_SOURCE: u64 = 2 * 1024 * 1024;
 const BRACKETS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
@@ -54,6 +57,9 @@ pub struct Document {
     pub top: usize,
     pub left: usize,
     pub dirty: bool,
+    pub revision: u64,
+    pub error_lines: ErrorLines,
+    pub diagnostics_current: bool,
     goal_column: Option<usize>,
     manual_scroll: bool,
     saved: String,
@@ -82,6 +88,9 @@ impl Document {
             top: 0,
             left: 0,
             dirty: false,
+            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+            error_lines: ErrorLines::new(),
+            diagnostics_current: false,
             goal_column: None,
             manual_scroll: false,
             saved,
@@ -100,6 +109,11 @@ impl Document {
     }
     pub fn language(&self) -> Language {
         Language::of(&self.path)
+    }
+    pub fn invalidate_diagnostics(&mut self) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.error_lines.clear();
+        self.diagnostics_current = false;
     }
     pub fn selection(&self) -> Option<(Position, Position)> {
         self.anchor
@@ -186,6 +200,7 @@ impl Document {
         };
         if let Some(state) = state {
             self.lines = state.text.split('\n').map(str::to_owned).collect();
+            self.invalidate_diagnostics();
             self.cursor = state.cursor;
             self.anchor = None;
             self.follow_cursor();
@@ -312,6 +327,7 @@ impl Document {
     pub fn replace_all(&mut self, value: &str) {
         self.checkpoint();
         self.lines = value.split('\n').map(str::to_owned).collect();
+        self.invalidate_diagnostics();
         self.cursor = Position::default();
         self.anchor = None;
         self.follow_cursor();
@@ -336,6 +352,7 @@ impl Document {
             byte: next_grapheme_boundary(last, byte),
         };
         self.lines.splice(start.row..=end.row, replacement);
+        self.invalidate_diagnostics();
         self.cursor = cursor;
         self.anchor = None;
         self.follow_cursor();

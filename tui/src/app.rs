@@ -1,7 +1,8 @@
 use crate::{
     ai::{Chat, ChatMode, EditReply, Message, Proposal, Reply, Turn, PROMPTS},
     completion::{self, Completion},
-    editor::{Document, Position, SaveSnapshot, TAB_SIZE},
+    diagnostics::ErrorLines,
+    editor::{Document, Language, Position, SaveSnapshot, TAB_SIZE},
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
     test_cases::{CaseAction, Detail, Panel as Cases, TestCase},
     text_input::TextInput,
@@ -348,6 +349,9 @@ pub struct App {
     job: Option<Job>,
     ai_job: Option<Job>,
     run_path: Option<PathBuf>,
+    run_revision: Option<u64>,
+    test_revision: Option<u64>,
+    syntax_check: Option<SyntaxCheck>,
     run_done: Option<Instant>,
     clipboard: String,
     search: Option<SearchJob>,
@@ -378,6 +382,11 @@ struct SaveTask {
 struct SearchJob {
     output: Receiver<Vec<Choice>>,
     stop: Arc<AtomicBool>,
+}
+struct SyntaxCheck {
+    revision: u64,
+    due: Instant,
+    job: Option<Job<ErrorLines>>,
 }
 impl Drop for SearchJob {
     fn drop(&mut self) {
@@ -430,6 +439,9 @@ impl App {
             job: None,
             ai_job: None,
             run_path: None,
+            run_revision: None,
+            test_revision: None,
+            syntax_check: None,
             run_done: None,
             clipboard: String::new(),
             search: None,
@@ -584,6 +596,11 @@ impl App {
                 self.record_history(&path, "Tests", &detail, None);
             }
         }
+        if let Some(lines) = self.cases.source_errors.take() {
+            if let Some(revision) = self.test_revision.take() {
+                self.set_error_lines(revision, lines);
+            }
+        }
         self.follow_test_case_source();
         if self
             .run_done
@@ -607,7 +624,13 @@ impl App {
                         append(&mut self.console.output, &text);
                     }
                 }
+                Update::Diagnostics(lines) => {
+                    if let Some(revision) = self.run_revision.take() {
+                        self.set_error_lines(revision, lines);
+                    }
+                }
                 Update::Finished(result) => {
+                    self.run_revision = None;
                     self.phase = match result.message.as_str() {
                         "Completed" => Phase::Completed,
                         "Stopped" => Phase::Stopped,
@@ -695,6 +718,65 @@ impl App {
             }
         }
         self.start_ai_save();
+        self.tick_syntax_check();
+    }
+
+    fn set_error_lines(&mut self, revision: u64, mut lines: ErrorLines) {
+        if let Some(doc) = self.docs.iter_mut().find(|doc| doc.revision == revision) {
+            lines.retain(|line| *line < doc.lines.len());
+            doc.error_lines = lines;
+            doc.diagnostics_current = true;
+        }
+    }
+
+    fn tick_syntax_check(&mut self) {
+        let revision = self
+            .doc()
+            .filter(|doc| {
+                !doc.diagnostics_current
+                    && matches!(
+                        doc.language(),
+                        Language::Cpp | Language::Python | Language::Java | Language::JavaScript
+                    )
+            })
+            .map(|doc| doc.revision);
+        let Some(revision) = revision.filter(|_| self.job.is_none() && !self.cases.running())
+        else {
+            self.syntax_check = None;
+            return;
+        };
+        if !self
+            .syntax_check
+            .as_ref()
+            .is_some_and(|check| check.revision == revision)
+        {
+            self.syntax_check = Some(SyntaxCheck {
+                revision,
+                due: Instant::now() + Duration::from_millis(700),
+                job: None,
+            });
+        }
+        let check = self.syntax_check.as_ref().unwrap();
+        if let Some(job) = &check.job {
+            match job.rx.try_recv() {
+                Ok(lines) => self.set_error_lines(revision, lines),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.set_error_lines(revision, ErrorLines::new())
+                }
+            }
+            self.syntax_check = None;
+        } else if Instant::now() >= check.due {
+            let doc = self.doc().unwrap();
+            let request = RunRequest {
+                workspace: self.ws.root.clone(),
+                path: doc.path.clone(),
+                code: doc.text(),
+                input: String::new(),
+                language: doc.language(),
+            };
+            self.syntax_check.as_mut().unwrap().job = Some(jobs::check(request));
+        }
     }
 
     pub fn phase(&self) -> Phase {
@@ -1240,7 +1322,9 @@ impl App {
             input: self.console.input.text().to_owned(),
             language: doc.language(),
         };
+        let revision = doc.revision;
         self.run_path = Some(request.path.clone());
+        self.run_revision = Some(revision);
         self.job = Some(jobs::run(request));
         self.phase = Phase::Running;
         self.run_done = None;
@@ -2044,7 +2128,10 @@ impl App {
                     Ok(new) => {
                         let cases = self.rename_test_cases(&path, &new);
                         for doc in &mut self.docs {
-                            remap_path(&mut doc.path, &path, &new);
+                            if doc.path.starts_with(&path) {
+                                remap_path(&mut doc.path, &path, &new);
+                                doc.invalidate_diagnostics();
+                            }
                         }
                         for recent in &mut self.ws.state.recent {
                             remap_path(recent, &path, &new);

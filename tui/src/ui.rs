@@ -603,13 +603,31 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     }
     for (index, line) in doc.lines.iter().enumerate().skip(doc.top).take(height) {
         let is_line = index == doc.cursor.row;
-        let bg = if is_line { d.current_line } else { d.bg };
+        let has_error = doc.error_lines.contains(&index);
+        let bg = if has_error {
+            d.error_line
+        } else if is_line {
+            d.current_line
+        } else {
+            d.bg
+        };
+        let number = if has_error {
+            d.error
+        } else if is_line {
+            d.blue
+        } else {
+            d.muted
+        };
         let y = code.y + (index - doc.top) as u16;
         let mut spans = vec![Span::styled(
-            format!(" {:>g$} {} ", index + 1, d.glyph("│", "|"), g = line_digits),
-            Style::default()
-                .fg(if is_line { d.blue } else { d.muted })
-                .bg(bg),
+            format!(
+                "{}{:>g$} {} ",
+                if has_error { "!" } else { " " },
+                index + 1,
+                d.glyph("│", "|"),
+                g = line_digits
+            ),
+            Style::default().fg(number).bg(bg),
         )];
         let styles = syntax(line, doc.language(), d);
         let leading = line
@@ -632,7 +650,13 @@ fn editor(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
             let selected = selection.is_some_and(|(a, b)| a <= mark && mark < b);
             let cursor = focus && !insert_cursor && mark == doc.cursor;
             let style = Style::default()
-                .fg(if cursor { d.bg } else { styles[byte] })
+                .fg(if cursor {
+                    d.bg
+                } else if has_error && bg == d.bg && !selected {
+                    d.error
+                } else {
+                    styles[byte]
+                })
                 .bg(if cursor {
                     d.blue
                 } else if selected {

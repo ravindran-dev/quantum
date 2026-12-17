@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::{self, ErrorLines},
     editor::Language,
     test_cases::{CaseResult, TestCase, Verdict},
 };
@@ -15,7 +16,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -35,6 +36,7 @@ pub enum Phase {
 pub enum Update {
     Phase(Phase),
     Output(bool, String),
+    Diagnostics(ErrorLines),
     Finished(Outcome),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,33 +113,64 @@ fn spawn<T: Send + 'static>(work: impl FnOnce(&Sender<T>, &AtomicBool) + Send + 
 
 pub fn run(request: RunRequest) -> Job {
     start(move |tx, stop| {
-        match prepare(&request, |compile| {
+        let mut errors = ErrorLines::new();
+        let prepared = prepare(&request, |compile, source| {
             let _ = tx.send(Update::Phase(Phase::Compiling));
-            process(
+            let execution = execute(
                 compile,
                 &request.workspace,
-                String::new(),
-                tx,
+                "",
                 stop,
-                60,
-                true,
-            )
-        })? {
-            Prepared::Failed(status) => Ok(status),
-            Prepared::Ready(program) => {
+                Duration::from_secs(60),
+                Some((tx, true)),
+            )?;
+            errors = diagnostics::compiler_errors(source, &execution.stderr.text());
+            errors.extend(diagnostics::compiler_errors(
+                source,
+                &execution.stdout.text(),
+            ));
+            execution.status
+        });
+        let result = match prepared {
+            Err(error) => Err(error),
+            Ok(Prepared::Failed(status)) => Ok(status),
+            Ok(Prepared::Ready(program)) => {
                 let _ = tx.send(Update::Phase(Phase::Running));
-                process(
+                let execution = execute(
                     &mut program.command(),
                     &request.workspace,
-                    request.input,
-                    tx,
+                    &request.input,
                     stop,
-                    30,
-                    false,
-                )
+                    Duration::from_secs(30),
+                    Some((tx, false)),
+                )?;
+                if execution
+                    .status
+                    .as_ref()
+                    .is_ok_and(|status| !status.success())
+                {
+                    errors = runtime_errors(&request, &execution.stderr.text());
+                }
+                execution.status
             }
+        };
+        if !stop.load(Ordering::Relaxed) {
+            let _ = tx.send(Update::Diagnostics(errors));
         }
+        result
     })
+}
+
+fn runtime_errors(request: &RunRequest, output: &str) -> ErrorLines {
+    let namespace = (request.language == Language::Java)
+        .then(|| java_package(&request.code))
+        .flatten();
+    diagnostics::runtime_errors(
+        request.language,
+        &request.path,
+        output,
+        namespace.as_deref(),
+    )
 }
 
 struct Program {
@@ -167,62 +200,22 @@ enum Prepared {
 
 fn prepare(
     request: &RunRequest,
-    compile_once: impl FnOnce(&mut Command) -> io::Result<ExitStatus>,
+    compile_once: impl FnOnce(&mut Command, &Path) -> io::Result<ExitStatus>,
 ) -> io::Result<Prepared> {
-    let cwd = &request.workspace;
-    let tmp = tempfile::tempdir()?;
-    let source = tmp.path().join(
-        request
-            .path
-            .file_name()
-            .ok_or_else(|| io::Error::other("Missing source filename"))?,
-    );
-    let binary = tmp.path().join("program");
-    fs::write(&source, &request.code)?;
+    let (tmp, source) = source_snapshot(request)?;
+    if let Some(mut compile) = compiler(request, &source, tmp.path(), false)? {
+        let status = compile_once(&mut compile, &source)?;
+        if !status.success() {
+            return Ok(Prepared::Failed(status));
+        }
+    }
     let mut exec;
     match request.language {
         Language::Cpp => {
-            let mut compile = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "g++".into()));
-            compile
-                .arg("-std=c++17")
-                .arg("-iquote")
-                .arg(request.path.parent().unwrap_or(cwd))
-                .arg("-I")
-                .arg(cwd.join("include"))
-                .arg("-x")
-                .arg("c++")
-                .arg(&source)
-                .arg("-o")
-                .arg(&binary);
-            let status = compile_once(&mut compile)?;
-            if !status.success() {
-                return Ok(Prepared::Failed(status));
-            }
-            exec = Command::new(&binary);
+            exec = Command::new(tmp.path().join("program"));
         }
         Language::Java => {
             let namespace = java_package(&request.code);
-            let parent = request.path.parent().unwrap_or(cwd);
-            let package_path: PathBuf = namespace.iter().flat_map(|name| name.split('.')).collect();
-            let root = if parent.ends_with(&package_path) {
-                parent
-                    .ancestors()
-                    .nth(package_path.components().count())
-                    .unwrap_or(cwd)
-            } else {
-                cwd
-            };
-            let mut compile = Command::new("javac");
-            compile
-                .arg("-d")
-                .arg(tmp.path())
-                .arg("-sourcepath")
-                .arg(std::env::join_paths([root, cwd]).map_err(io::Error::other)?)
-                .arg(&source);
-            let status = compile_once(&mut compile)?;
-            if !status.success() {
-                return Ok(Prepared::Failed(status));
-            }
             let name = request
                 .path
                 .file_stem()
@@ -261,6 +254,162 @@ fn prepare(
         directory: tmp,
         template: exec,
     }))
+}
+
+fn source_snapshot(request: &RunRequest) -> io::Result<(tempfile::TempDir, PathBuf)> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join(
+        request
+            .path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Missing source filename"))?,
+    );
+    fs::write(&source, &request.code)?;
+    Ok((tmp, source))
+}
+
+fn compiler(
+    request: &RunRequest,
+    source: &Path,
+    directory: &Path,
+    check: bool,
+) -> io::Result<Option<Command>> {
+    let cwd = &request.workspace;
+    let parent = request.path.parent().unwrap_or(cwd);
+    let mut command = match request.language {
+        Language::Cpp => {
+            let mut command = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "g++".into()));
+            command
+                .arg("-std=c++17")
+                .arg("-iquote")
+                .arg(parent)
+                .arg("-I")
+                .arg(cwd.join("include"))
+                .args(["-x", "c++"]);
+            if check {
+                command.arg("-fsyntax-only");
+            } else {
+                command.arg("-o").arg(directory.join("program"));
+            }
+            command
+        }
+        Language::Java => {
+            let namespace = java_package(&request.code);
+            let package_path: PathBuf = namespace.iter().flat_map(|name| name.split('.')).collect();
+            let root = if parent.ends_with(&package_path) {
+                parent
+                    .ancestors()
+                    .nth(package_path.components().count())
+                    .unwrap_or(cwd)
+            } else {
+                cwd
+            };
+            let mut command = Command::new("javac");
+            command
+                .args(["-J-Duser.language=en", "-J-Duser.country=US"])
+                .arg("-d")
+                .arg(directory)
+                .arg("-sourcepath")
+                .arg(std::env::join_paths([root, cwd]).map_err(io::Error::other)?);
+            if check {
+                command.arg("-proc:none");
+            }
+            command
+        }
+        _ => return Ok(None),
+    };
+    command.env("LC_ALL", "C.UTF-8").arg(source);
+    Ok(Some(command))
+}
+
+pub fn check(request: RunRequest) -> Job<ErrorLines> {
+    spawn(move |tx, stop| {
+        let _ = tx.send(check_source(&request, stop).unwrap_or_default());
+    })
+}
+
+fn check_source(request: &RunRequest, stop: &AtomicBool) -> io::Result<ErrorLines> {
+    let (tmp, source) = source_snapshot(request)?;
+    let compiler = compiler(request, &source, tmp.path(), true)?;
+    let compiled = compiler.is_some();
+    let mut command = if let Some(compiler) = compiler {
+        compiler
+    } else {
+        match request.language {
+            Language::Python => {
+                let mut command = Command::new("python3");
+                command
+                    .args([
+                        "-I",
+                        "-c",
+                        "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')",
+                    ])
+                    .arg(&source);
+                command
+            }
+            Language::JavaScript => {
+                if source
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+                {
+                    if let Some(kind) = js_package_type(&request.path) {
+                        fs::write(
+                            tmp.path().join("package.json"),
+                            format!(r#"{{"type":"{kind}"}}"#),
+                        )?;
+                    }
+                }
+                let mut command = Command::new("node");
+                command
+                    .env_remove("NODE_OPTIONS")
+                    .arg("--check")
+                    .arg(&source);
+                command
+            }
+            _ => return Ok(ErrorLines::new()),
+        }
+    };
+    let execution = execute(
+        &mut command,
+        &request.workspace,
+        "",
+        stop,
+        Duration::from_secs(15),
+        None,
+    )?;
+    if execution.status?.success() {
+        return Ok(ErrorLines::new());
+    }
+    let stderr = execution.stderr.text();
+    if compiled {
+        let mut errors = diagnostics::compiler_errors(&source, &stderr);
+        errors.extend(diagnostics::compiler_errors(
+            &source,
+            &execution.stdout.text(),
+        ));
+        Ok(errors)
+    } else {
+        Ok(diagnostics::runtime_errors(
+            request.language,
+            &source,
+            &stderr,
+            None,
+        ))
+    }
+}
+
+fn js_package_type(path: &Path) -> Option<&'static str> {
+    let manifest = path
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("package.json"))
+        .find(|manifest| manifest.is_file())?;
+    let package: serde_json::Value = serde_json::from_slice(&fs::read(manifest).ok()?).ok()?;
+    match package["type"].as_str() {
+        Some("module") => Some("module"),
+        Some("commonjs") => Some("commonjs"),
+        _ => None,
+    }
 }
 
 fn java_package(mut code: &str) -> Option<String> {
@@ -385,6 +534,9 @@ fn pump(mut pipe: impl Read, stream: Stream<'_>, finished: &AtomicBool) -> Captu
         };
         let used = n.min(remaining);
         remaining -= used;
+        if stream.is_none_or(|(_, is_error)| is_error) {
+            capture.bytes.extend_from_slice(&buf[..used]);
+        }
         if let Some((tx, is_error)) = stream {
             pending.extend(&buf[..used]);
             let suffix = std::str::from_utf8(&pending)
@@ -398,8 +550,6 @@ fn pump(mut pipe: impl Read, stream: Stream<'_>, finished: &AtomicBool) -> Captu
                 ));
                 pending.drain(..suffix);
             }
-        } else {
-            capture.bytes.extend_from_slice(&buf[..used]);
         }
         if used < n {
             capture.truncated = true;
@@ -530,6 +680,7 @@ pub enum SuiteUpdate {
     BuildLog(String),
     Running,
     Case(CaseResult),
+    Diagnostics(ErrorLines),
     Finished(SuiteFinish),
 }
 
@@ -553,7 +704,8 @@ pub(crate) fn run_suite_with(
     timeout: Duration,
 ) -> Job<SuiteUpdate> {
     spawn(move |tx, stop| {
-        let prepared = prepare(&request, |compiler| {
+        let mut build_errors = ErrorLines::new();
+        let prepared = prepare(&request, |compiler, source| {
             let _ = tx.send(SuiteUpdate::Compiling);
             let run = execute(
                 compiler,
@@ -568,6 +720,7 @@ pub(crate) fn run_suite_with(
                 log.push('\n');
             }
             log.push_str(&run.stderr.text());
+            build_errors = diagnostics::compiler_errors(source, &log);
             let _ = tx.send(SuiteUpdate::BuildLog(log));
             run.status
         });
@@ -580,6 +733,7 @@ pub(crate) fn run_suite_with(
             Ok(Prepared::Ready(program)) => {
                 let _ = tx.send(SuiteUpdate::Running);
                 let next = AtomicUsize::new(0);
+                let runtime = Mutex::new(ErrorLines::new());
                 thread::scope(|scope| {
                     for _ in 0..workers.max(1).min(cases.len()) {
                         scope.spawn(|| {
@@ -589,6 +743,10 @@ pub(crate) fn run_suite_with(
                                     break;
                                 };
                                 let result = run_case(&program, case, stop, timeout);
+                                if result.verdict == Verdict::RuntimeError {
+                                    let errors = runtime_errors(&request, &result.stderr);
+                                    runtime.lock().unwrap().extend(errors);
+                                }
                                 if tx.send(SuiteUpdate::Case(result)).is_err() {
                                     break;
                                 }
@@ -596,6 +754,7 @@ pub(crate) fn run_suite_with(
                         });
                     }
                 });
+                build_errors.extend(runtime.into_inner().unwrap());
                 if stop.load(Ordering::Relaxed) {
                     SuiteFinish::Stopped
                 } else {
@@ -603,6 +762,9 @@ pub(crate) fn run_suite_with(
                 }
             }
         };
+        if !stop.load(Ordering::Relaxed) {
+            let _ = tx.send(SuiteUpdate::Diagnostics(build_errors));
+        }
         let _ = tx.send(SuiteUpdate::Finished(finish));
     })
 }

@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::ErrorLines,
     editor::atomic_write,
     jobs::{self, Job, RunRequest, SuiteFinish, SuiteUpdate},
     text_input::TextInput,
@@ -374,6 +375,7 @@ pub struct Panel {
     pub pending: BTreeSet<u64>,
     pub build_log: String,
     pub build_error: bool,
+    pub source_errors: Option<ErrorLines>,
     pub status: &'static str,
     failed: BTreeSet<u64>,
     job: Option<Job<SuiteUpdate>>,
@@ -460,6 +462,7 @@ impl Panel {
         self.run_passed = 0;
         self.results.retain(|id, _| !self.pending.contains(id));
         self.build_error = false;
+        self.source_errors = None;
         self.build_log.clear();
         self.show_detail(Detail::Result);
         self.status = "Preparing";
@@ -478,6 +481,7 @@ impl Panel {
             match update {
                 SuiteUpdate::Compiling => self.status = "Compiling",
                 SuiteUpdate::BuildLog(log) => self.build_log = log,
+                SuiteUpdate::Diagnostics(lines) => self.source_errors = Some(lines),
                 SuiteUpdate::Running => self.status = "Running",
                 SuiteUpdate::Case(result) => {
                     self.pending.remove(&result.id);
