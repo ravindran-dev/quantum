@@ -1,5 +1,5 @@
 use crate::{
-    ai::{Chat, Message, Proposal, Reply, Turn, PROMPTS},
+    ai::{Chat, ChatMode, EditReply, Message, Proposal, Reply, Turn, PROMPTS},
     completion::{self, Completion},
     editor::{Document, Position, SaveSnapshot, TAB_SIZE},
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
@@ -671,8 +671,19 @@ impl App {
                     };
                     if turn.reply == Reply::Complete {
                         if let Some((path, original)) = self.ai.context.take() {
-                            match Proposal::parse(path, original, &turn.answer) {
-                                Ok(proposal) => self.pending_ai_edit = proposal,
+                            match EditReply::parse(path, original, &turn.answer, turn.mode) {
+                                Ok(Some(reply)) => {
+                                    if let Some(message) = reply.message {
+                                        turn.answer = message;
+                                    }
+                                    self.pending_ai_edit = reply.proposal;
+                                }
+                                Ok(None) if turn.mode == ChatMode::Edit => {
+                                    turn.notice =
+                                        "No changes saved. Quantum AI did not return an edit."
+                                            .into();
+                                }
+                                Ok(None) => {}
                                 Err(error) => turn.notice = error,
                             }
                         }
@@ -857,9 +868,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(_, (label, _, _))| matches_query(label, &q))
-                .map(|(i, (label, _, edit))| Choice {
+                .map(|(i, (label, _, mode))| Choice {
                     label: (*label).into(),
-                    right: if *edit { "Edit & Save" } else { "Ask" }.into(),
+                    right: mode.label().into(),
                     action: PopupAction::AiPrompt(i),
                 })
                 .collect(),
@@ -1039,7 +1050,7 @@ impl App {
             BigO => {
                 self.ai.open = true;
                 self.focus = Focus::Ai;
-                self.send_ai(PROMPTS[5].1.to_owned(), false);
+                self.send_ai(PROMPTS[5].1.to_owned(), ChatMode::Ask);
             }
             Refresh => {
                 self.ws.refresh();
@@ -1241,7 +1252,7 @@ impl App {
         self.console.scroll = 0;
         self.console.outcome = None;
     }
-    fn send_ai(&mut self, question: String, edit: bool) -> bool {
+    fn send_ai(&mut self, question: String, mode: ChatMode) -> bool {
         if self.ai_busy() {
             self.tell("Wait for the current AI request to finish", true);
             return false;
@@ -1250,10 +1261,12 @@ impl App {
             return false;
         }
         let doc = self.doc();
-        if edit && doc.is_none() {
+        if mode == ChatMode::Edit && doc.is_none() {
             self.tell("Open the file you want Quantum AI to edit", true);
             return false;
         }
+        let mode = if doc.is_some() { mode } else { ChatMode::Ask };
+        let edit = mode != ChatMode::Ask;
         let code = doc.map(Document::text).unwrap_or_default();
         if code.len() > 500_000 {
             self.tell("The active file exceeds the 500 KB AI context limit", true);
@@ -1296,11 +1309,12 @@ impl App {
             "language": doc.map_or("text", |doc| doc.language().api()),
             "filename": file,
             "edit": edit,
+            "auto": mode == ChatMode::Auto,
         });
         self.ai.turns.push(Turn {
             question,
             file,
-            edit,
+            mode,
             answer: String::new(),
             notice: String::new(),
             reply: Reply::Waiting,
@@ -1641,7 +1655,7 @@ impl App {
         if self.focus == Focus::Ai {
             match (k.code, control, k.modifiers.contains(M::ALT)) {
                 (K::Char('e'), false, true) => {
-                    self.ai.edit = !self.ai.edit;
+                    self.ai.mode = self.ai.mode.next();
                     return;
                 }
                 (K::Char('i' | 'I'), false, true) => {
@@ -1792,7 +1806,7 @@ impl App {
         match k.code {
             K::Enter if k.modifiers.intersects(M::SHIFT | M::ALT) => self.ai.draft.insert("\n"),
             K::Enter => {
-                if self.send_ai(self.ai.draft.text().trim().to_owned(), self.ai.edit) {
+                if self.send_ai(self.ai.draft.text().trim().to_owned(), self.ai.mode) {
                     self.ai.draft.clear();
                 }
             }
@@ -2127,8 +2141,8 @@ impl App {
                             self.overlay.as_mut().unwrap().selected = i;
                         }
                         PopupAction::AiPrompt(i) => {
-                            let (_, prompt, edit) = PROMPTS[i];
-                            self.ai.edit = edit;
+                            let (_, prompt, mode) = PROMPTS[i];
+                            self.ai.mode = mode;
                             let mut text = String::new();
                             if !self.ai.draft.text().is_empty() {
                                 text.push('\n');
@@ -2357,7 +2371,7 @@ impl App {
                     return;
                 }
                 if has(self.hits.ai_edit) {
-                    self.ai.edit = !self.ai.edit;
+                    self.ai.mode = self.ai.mode.next();
                 }
                 if has(self.hits.ai_prompt) {
                     self.overlay(Dialog::AiPrompts);

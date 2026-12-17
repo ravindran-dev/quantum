@@ -47,7 +47,7 @@ The installer creates a **QuantumIDE TUI** entry for Dmon Hub and app launchers.
 | Enter / Shift+Enter | Send a chat message / insert a newline (Alt+Enter also works) |
 | Arrows / Shift+Arrows | Move the caret / select text in the chat prompt or STDIN |
 | Ctrl+A / Ctrl+X | Select all / cut the selection in the chat prompt or STDIN |
-| Alt+E / Ctrl+T | Switch Ask and Edit & Save modes / choose a prompt template |
+| Alt+E / Ctrl+T | Cycle Auto, Edit & Save, and Ask / choose a prompt template |
 | Ctrl+R | View the latest saved AI diff |
 | PgUp / PgDn | Scroll the chat or edit review |
 | Ctrl+C / Ctrl+V | Copy selection, line or focused output / paste |
@@ -95,6 +95,6 @@ For plain files, alternate input and output blocks and separate each block with 
 
 For payloads with blank lines, use `Input` and `Output` headings with fenced blocks. The importer preserves all content inside each fence, including indentation, blank lines, trailing spaces, and line endings. Optional `Test Case` headings can name cases. A missing output or unclosed fence prevents the entire import and reports the line to fix.
 
-Quantum AI attaches the active editor buffer when you send a message and includes recent chat turns about that file. Ask mode answers questions. Edit & Save writes valid changes directly to the active file and updates its editor buffer. Press **Ctrl+R** to view the latest saved diff. Use **u**, then **Ctrl+S**, to undo and save the reversal, or open the previous version in Local History. QuantumIDE checks the buffer and the on-disk file before saving.
+Quantum AI attaches the active editor buffer and includes recent chat turns about that file. Auto is the default mode and saves valid edits when you ask for a change to the active file. Use Edit & Save to request an edit explicitly, or Ask for a read-only reply. Saved edits update the editor buffer. Press **Ctrl+R** to view the latest saved diff. Use **u**, then **Ctrl+S**, to undo and save the reversal, or open the previous version in Local History. QuantumIDE checks the buffer and the on-disk file before saving.
 
 Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL` in the Quantum repository’s root `.env` to use Gemini streaming from Dmon. Environment variables take precedence. Setting `QUANTUM_BACKEND_URL` selects the existing Quantum `/api/ai/chat` endpoint, which returns each reply in one response. `QUANTUM_ID_TOKEN` optionally forwards an existing Firebase token. The conversation stays in memory for the current session. Workspace files and local history stay on this machine.

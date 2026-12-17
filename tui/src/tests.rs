@@ -978,12 +978,15 @@ fn navigation_labels_fit_and_dismissed_pickers_restore_explorer_highlight() {
 
 #[test]
 fn ai_composer_remains_editable_across_layouts() {
+    use crate::ai::ChatMode;
+
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("main.cpp");
     fs::write(&file, "int main() {}\n").unwrap();
     let mut app = App::new(Workspace::new(temp.path().into()).unwrap());
     app.open(&file);
     key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+    assert_eq!(app.ai.mode, ChatMode::Auto);
     app.paste("Explain 界x");
     key(&mut app, KeyCode::Left, KeyModifiers::NONE);
     key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
@@ -1003,7 +1006,13 @@ fn ai_composer_remains_editable_across_layouts() {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        for label in ["Message", "main.cpp", "Enter Send", "Ctrl+T Prompts"] {
+        for label in [
+            "Auto",
+            "Message",
+            "main.cpp",
+            "Enter Send",
+            "Ctrl+T Prompts",
+        ] {
             assert!(screen.contains(label), "{cols}x{rows} missing {label}");
         }
         assert!(app.hits.ai.width > 0);
@@ -1012,7 +1021,7 @@ fn ai_composer_remains_editable_across_layouts() {
     key(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
     app.paste("Fix");
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(app.ai.edit);
+    assert_eq!(app.ai.mode, ChatMode::Edit);
     assert!(app.ai.draft.text().starts_with("Explain x\nj\nFix "));
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
@@ -1021,7 +1030,7 @@ fn ai_composer_remains_editable_across_layouts() {
 
 #[test]
 fn ai_edits_save_and_refuse_stale_source() {
-    use crate::ai::Proposal;
+    use crate::ai::{ChatMode, EditReply};
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("main.cpp");
     let original = "int a = 1;\nint b = 2;\n";
@@ -1034,25 +1043,53 @@ fn ai_edits_save_and_refuse_stale_source() {
 {"edits":[{"search":"a = 1","replace":"a = 3"},{"search":"b = 2","replace":"b = 4"}]}
 ```
 "#;
-    let proposal = Proposal::parse(file.clone(), original.into(), answer)
+    let proposal = EditReply::parse(file.clone(), original.into(), answer, ChatMode::Edit)
         .unwrap()
+        .unwrap()
+        .proposal
         .unwrap();
 
     let unmarked = "```cpp\nint changed;\n```";
-    assert!(Proposal::parse(file.clone(), original.into(), unmarked)
-        .unwrap()
-        .is_none());
+    assert!(
+        EditReply::parse(file.clone(), original.into(), unmarked, ChatMode::Edit)
+            .unwrap()
+            .is_none()
+    );
     let lone_json = "```json\n{\"edits\":[{\"search\":\"a = 1\",\"replace\":\"a = 3\"}]}\n```";
-    assert!(Proposal::parse(file.clone(), original.into(), lone_json)
-        .unwrap()
-        .is_some());
+    assert!(
+        EditReply::parse(file.clone(), original.into(), lone_json, ChatMode::Edit)
+            .unwrap()
+            .is_some()
+    );
     let example = format!("An example structure follows.\n{lone_json}");
-    assert!(Proposal::parse(file.clone(), original.into(), &example)
-        .unwrap()
-        .is_none());
+    assert!(
+        EditReply::parse(file.clone(), original.into(), &example, ChatMode::Edit)
+            .unwrap()
+            .is_none()
+    );
     let incomplete = "```quantum-edit\n{}\n";
-    assert!(Proposal::parse(file.clone(), original.into(), incomplete).is_err());
-    assert!(Proposal::parse(file.clone(), original.repeat(2), answer).is_err());
+    assert!(EditReply::parse(file.clone(), original.into(), incomplete, ChatMode::Edit).is_err());
+    assert!(EditReply::parse(file.clone(), original.repeat(2), answer, ChatMode::Edit).is_err());
+    assert!(
+        EditReply::parse(file.clone(), original.into(), lone_json, ChatMode::Auto)
+            .unwrap()
+            .is_none()
+    );
+
+    let question_reply = serde_json::json!({"message": answer, "edits": []});
+    let reply = EditReply::parse(
+        file.clone(),
+        original.into(),
+        &question_reply.to_string(),
+        ChatMode::Auto,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.message.as_deref(), Some(answer));
+    assert!(
+        reply.proposal.is_none(),
+        "code examples in chat must not be applied"
+    );
 
     let finish_save = |app: &mut App| {
         let deadline = Instant::now() + Duration::from_secs(3);

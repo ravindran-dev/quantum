@@ -1,5 +1,5 @@
 use crate::{
-    ai::{standalone_edit_json, Reply, Turn},
+    ai::{standalone_edit_json, ChatMode, Reply, Turn},
     app::{clean, App, Confirm, Dialog, Focus, Hitboxes, Mode, NAV},
     design::Design,
     editor::{cells, filename, glyph_width, Language, Position, TAB_SIZE},
@@ -1456,16 +1456,12 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     .areas(inner);
 
     let context_style = Style::default().fg(d.secondary).bg(d.raised);
-    let mode = if app.ai.edit {
-        " Edit & Save "
-    } else {
-        " Ask "
-    };
+    let mode = format!(" {} ", app.ai.mode.label());
     let filename = app.doc().map(|doc| app.ws.path_label(&doc.path));
     let context_label = filename.as_deref().unwrap_or("No file attached");
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(mode, d.active()),
+            Span::styled(mode.as_str(), d.active()),
             line_box(
                 format!(
                     "  {}",
@@ -1504,7 +1500,7 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         )));
         lines.push(Line::default());
         for row in wrapped(
-            "Ask about your code, or use Edit & Save to update the active file.",
+            "Ask about your code or tell Quantum AI what to change in the active file.",
             width,
         ) {
             lines.push(Line::from(line_box(format!("  {row}"), d.secondary)));
@@ -1519,9 +1515,7 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
                     line_box(
                         turn.file
                             .as_ref()
-                            .map(|name| {
-                                format!("  {}  {name}", if turn.edit { "Edit" } else { "Ask" })
-                            })
+                            .map(|name| format!("  {}  {name}", turn.mode.label()))
                             .unwrap_or_default(),
                         d.secondary,
                     ),
@@ -1569,10 +1563,10 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         &mut app.ai.draft,
         d,
         focused && app.overlay.is_none(),
-        if app.ai.edit {
-            "Describe the change…"
-        } else {
-            "Ask Quantum AI…"
+        match app.ai.mode {
+            ChatMode::Auto => "Ask a question or describe a change…",
+            ChatMode::Edit => "Describe the change…",
+            ChatMode::Ask => "Ask Quantum AI…",
         },
     );
     let hints = " Enter Send  Alt+E Mode  Ctrl+T Prompts";
@@ -1621,7 +1615,9 @@ fn append_chat_reply<'a>(
 ) {
     let mut code = false;
     let mut edit_block = false;
-    let answer = if turn.saved && standalone_edit_json(&turn.answer).starts_with('{') {
+    let answer = if (turn.saved || turn.mode != ChatMode::Ask && turn.reply == Reply::Waiting)
+        && standalone_edit_json(&turn.answer).starts_with('{')
+    {
         ""
     } else {
         turn.answer.as_str()

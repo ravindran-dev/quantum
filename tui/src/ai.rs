@@ -2,43 +2,69 @@ use crate::text_input::TextInput;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const PROMPTS: [(&str, &str, bool); 6] = [
+pub const PROMPTS: [(&str, &str, ChatMode); 6] = [
     (
         "Debug",
         "Find the likely bugs in this file and explain how to reproduce them.",
-        false,
+        ChatMode::Ask,
     ),
     (
         "Explain",
         "Explain how this code works and what the main functions do.",
-        false,
+        ChatMode::Ask,
     ),
     (
         "Fix",
         "Fix the issues in this file while preserving its intended behavior.",
-        true,
+        ChatMode::Edit,
     ),
     (
         "Optimize",
         "Improve the performance of this file while preserving its behavior.",
-        true,
+        ChatMode::Edit,
     ),
     (
         "Review",
         "Review this code for correctness, clarity, and edge cases.",
-        false,
+        ChatMode::Ask,
     ),
     (
         "Big-O",
         "Analyze time and space complexity with Big-O bounds. State your assumptions.",
-        false,
+        ChatMode::Ask,
     ),
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatMode {
+    #[default]
+    Auto,
+    Edit,
+    Ask,
+}
+
+impl ChatMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Edit => "Edit & Save",
+            Self::Ask => "Ask",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Edit,
+            Self::Edit => Self::Ask,
+            Self::Ask => Self::Auto,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Chat {
     pub open: bool,
-    pub edit: bool,
+    pub mode: ChatMode,
     pub draft: TextInput,
     pub scroll: usize,
     pub turns: Vec<Turn>,
@@ -63,7 +89,7 @@ pub enum Reply {
 pub struct Turn {
     pub question: String,
     pub file: Option<String>,
-    pub edit: bool,
+    pub mode: ChatMode,
     pub answer: String,
     pub notice: String,
     pub reply: Reply,
@@ -90,7 +116,13 @@ pub struct Change {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
+    message: Option<String>,
     edits: Vec<Change>,
+}
+
+pub struct EditReply {
+    pub message: Option<String>,
+    pub proposal: Option<Proposal>,
 }
 
 pub fn standalone_edit_json(answer: &str) -> &str {
@@ -102,10 +134,16 @@ pub fn standalone_edit_json(answer: &str) -> &str {
         .trim()
 }
 
-fn parse_patch(answer: &str) -> Result<Option<Patch>, String> {
+fn parse_patch(answer: &str, mode: ChatMode) -> Result<Option<Patch>, String> {
+    if let Ok(patch) = serde_json::from_str::<Patch>(standalone_edit_json(answer)) {
+        return Ok((mode == ChatMode::Edit || patch.message.is_some()).then_some(patch));
+    }
+    if mode != ChatMode::Edit {
+        return Ok(None);
+    }
     let mut lines = answer.lines();
     if !lines.by_ref().any(|line| line.trim() == "```quantum-edit") {
-        return Ok(serde_json::from_str(standalone_edit_json(answer)).ok());
+        return Ok(None);
     }
     let mut json = String::new();
     loop {
@@ -128,13 +166,31 @@ fn parse_patch(answer: &str) -> Result<Option<Patch>, String> {
         .map_err(|_| "The proposed edit could not be read. Ask Quantum AI to retry.".into())
 }
 
-impl Proposal {
-    pub fn parse(path: PathBuf, original: String, answer: &str) -> Result<Option<Self>, String> {
-        let Some(patch) = parse_patch(answer)? else {
+impl EditReply {
+    pub fn parse(
+        path: PathBuf,
+        original: String,
+        answer: &str,
+        mode: ChatMode,
+    ) -> Result<Option<Self>, String> {
+        let Some(patch) = parse_patch(answer, mode)? else {
             return Ok(None);
         };
+        Ok(Some(Self {
+            message: patch.message,
+            proposal: Proposal::from_changes(path, original, patch.edits)?,
+        }))
+    }
+}
+
+impl Proposal {
+    fn from_changes(
+        path: PathBuf,
+        original: String,
+        changes: Vec<Change>,
+    ) -> Result<Option<Self>, String> {
         let mut ranges = Vec::new();
-        for mut change in patch.edits {
+        for mut change in changes {
             if change.search == change.replace {
                 continue;
             }
