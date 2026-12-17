@@ -31,6 +31,59 @@ pub fn compiler_errors(source: &Path, output: &str) -> ErrorLines {
         .collect()
 }
 
+pub fn missing_cpp_brace(code: &str, errors: &ErrorLines) -> Option<(usize, usize)> {
+    let lines: Vec<_> = code.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let substantive = |line: &str| !line.trim().is_empty() && !line.trim_start().starts_with("//");
+    for &error in errors {
+        let Some(line) = lines.get(error) else {
+            continue;
+        };
+        let depth = indent(line);
+        let Some(header_row) = lines[..error]
+            .iter()
+            .rposition(|line| substantive(line) && indent(line) < depth)
+        else {
+            continue;
+        };
+        let header = lines[header_row].trim_end();
+        let trimmed = header.trim_start();
+        let condition = trimmed
+            .strip_prefix("if")
+            .or_else(|| trimmed.strip_prefix("} else if"));
+        if !condition.is_some_and(|rest| rest.trim_start().starts_with('(') && rest.ends_with(')'))
+        {
+            continue;
+        }
+        if !lines[header_row + 1..error]
+            .iter()
+            .any(|line| substantive(line))
+        {
+            continue;
+        }
+        let Some((offset, closer)) = lines[error + 1..]
+            .iter()
+            .enumerate()
+            .find(|(_, line)| substantive(line) && indent(line) <= indent(header))
+        else {
+            continue;
+        };
+        let closer_row = error + 1 + offset;
+        if indent(closer) == indent(header)
+            && closer.trim_start().starts_with('}')
+            && errors.range(closer_row..).next().is_some()
+        {
+            let start: usize = code
+                .split_inclusive('\n')
+                .take(header_row)
+                .map(str::len)
+                .sum();
+            return Some((header_row, start + header.len()));
+        }
+    }
+    None
+}
+
 pub fn runtime_errors(
     language: Language,
     source: &Path,

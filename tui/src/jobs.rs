@@ -124,11 +124,7 @@ pub fn run(request: RunRequest) -> Job {
                 Duration::from_secs(60),
                 Some((tx, true)),
             )?;
-            errors = diagnostics::compiler_errors(source, &execution.stderr.text());
-            errors.extend(diagnostics::compiler_errors(
-                source,
-                &execution.stdout.text(),
-            ));
+            errors = build_error_lines(&request, source, &execution, stop);
             execution.status
         });
         let result = match prepared {
@@ -377,24 +373,74 @@ fn check_source(request: &RunRequest, stop: &AtomicBool) -> io::Result<ErrorLine
         Duration::from_secs(15),
         None,
     )?;
+    if compiled {
+        return Ok(build_error_lines(request, &source, &execution, stop));
+    }
     if execution.status?.success() {
         return Ok(ErrorLines::new());
     }
-    let stderr = execution.stderr.text();
-    if compiled {
-        let mut errors = diagnostics::compiler_errors(&source, &stderr);
-        errors.extend(diagnostics::compiler_errors(
-            &source,
-            &execution.stdout.text(),
-        ));
+    Ok(diagnostics::runtime_errors(
+        request.language,
+        &source,
+        &execution.stderr.text(),
+        None,
+    ))
+}
+
+fn build_error_lines(
+    request: &RunRequest,
+    source: &Path,
+    execution: &Execution,
+    stop: &AtomicBool,
+) -> ErrorLines {
+    let mut errors = execution.compiler_errors(source);
+    if request.language != Language::Cpp
+        || errors.len() < 2
+        || stop.load(Ordering::Relaxed)
+        || !execution
+            .status
+            .as_ref()
+            .is_ok_and(|status| status.code() == Some(1))
+    {
+        return errors;
+    }
+    if let Some((row, offset)) = diagnostics::missing_cpp_brace(&request.code, &errors) {
+        if let Ok(verified) = check_cpp_brace(request, source, stop, offset) {
+            if verified.len() < errors.len() && errors.difference(&verified).count() >= 2 {
+                errors = verified;
+                errors.insert(row);
+            }
+        }
+    }
+    errors
+}
+
+fn check_cpp_brace(
+    request: &RunRequest,
+    source: &Path,
+    stop: &AtomicBool,
+    offset: usize,
+) -> io::Result<ErrorLines> {
+    let tmp = tempfile::tempdir()?;
+    let trial = tmp.path().join(source.file_name().unwrap());
+    let mut code = request.code.clone();
+    code.insert_str(offset, " {");
+    fs::write(&trial, code)?;
+    let mut command = compiler(request, &trial, tmp.path(), true)?.unwrap();
+    let execution = execute(
+        &mut command,
+        &request.workspace,
+        "",
+        stop,
+        Duration::from_secs(5),
+        None,
+    )?;
+    let errors = execution.compiler_errors(&trial);
+    let status = execution.status?;
+    if status.success() || status.code() == Some(1) && !errors.is_empty() {
         Ok(errors)
     } else {
-        Ok(diagnostics::runtime_errors(
-            request.language,
-            &source,
-            &stderr,
-            None,
-        ))
+        Err(io::Error::other("Could not verify C++ diagnostics"))
     }
 }
 
@@ -601,6 +647,14 @@ struct Execution {
     stderr: Capture,
 }
 
+impl Execution {
+    fn compiler_errors(&self, source: &Path) -> ErrorLines {
+        let mut errors = diagnostics::compiler_errors(source, &self.stderr.text());
+        errors.extend(diagnostics::compiler_errors(source, &self.stdout.text()));
+        errors
+    }
+}
+
 fn execute(
     cmd: &mut Command,
     cwd: &Path,
@@ -720,7 +774,7 @@ pub(crate) fn run_suite_with(
                 log.push('\n');
             }
             log.push_str(&run.stderr.text());
-            build_errors = diagnostics::compiler_errors(source, &log);
+            build_errors = build_error_lines(&request, source, &run, stop);
             let _ = tx.send(SuiteUpdate::BuildLog(log));
             run.status
         });

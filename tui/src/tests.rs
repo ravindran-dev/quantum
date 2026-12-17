@@ -751,6 +751,71 @@ fn live_checks_mark_the_unsaved_buffer_without_running_it() {
 }
 
 #[test]
+fn missing_cpp_branch_brace_replaces_follow_on_errors_with_the_header_line() {
+    if !std::process::Command::new(std::env::var_os("CXX").unwrap_or_else(|| "g++".into()))
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("ticket.cpp");
+    let source = concat!(
+        "int readRow() { return 1; }\n",
+        "int main() {\n",
+        "    int q = 1;\n",
+        "    const char* op = \"UPDATE\";\n",
+        "    while (q--) {\n",
+        "        int res = 0;\n",
+        "        if (op[0] == 'U')\n",
+        "\n",
+        "            auto newRow = readRow();\n",
+        "\n",
+        "            res += newRow;\n",
+        "        }\n",
+        "        if (res != 0) {}\n",
+        "    }\n",
+        "    return 0;\n",
+        "}\n",
+        "int still_broken = missing;\n",
+    );
+    fs::write(&file, source).unwrap();
+    let ws = Workspace::with_state_dir(temp.path().into(), &temp.path().join("state")).unwrap();
+    ws.cases
+        .save(&file, &[], vec![sample_case(1, "", "")])
+        .unwrap();
+    let mut app = App::new(ws);
+    app.open(&file);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app.doc().unwrap().diagnostics_current {
+        assert!(Instant::now() < deadline, "live check did not finish");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let expected = [6, 16].into();
+    assert_eq!(app.doc().unwrap().error_lines, expected);
+
+    key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+    wait_for_run(&mut app);
+    assert_eq!(app.doc().unwrap().error_lines, expected);
+    assert!(app.console.diagnostics.contains("newRow"));
+
+    app.doc_mut().unwrap().error_lines.clear();
+    key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(app.cases.running());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.cases.running() {
+        assert!(Instant::now() < deadline, "test run did not finish");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.doc().unwrap().error_lines, expected);
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+}
+
+#[test]
 fn failed_compile_opens_the_first_diagnostic_in_a_narrow_terminal() {
     if !std::process::Command::new("g++")
         .arg("--version")
