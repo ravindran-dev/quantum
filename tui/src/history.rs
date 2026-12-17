@@ -1,3 +1,4 @@
+use crate::jobs::Outcome;
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +24,15 @@ pub struct HistoryItem {
     pub path: PathBuf,
     pub kind: String,
     pub detail: String,
+    pub local_time: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RunSnapshot {
+    pub input: String,
+    pub output: String,
+    pub diagnostics: String,
+    pub outcome: Outcome,
 }
 
 pub struct HistoryStore(PathBuf);
@@ -38,6 +48,7 @@ fn item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
         path: from_path(row.get(2)?),
         kind: row.get(3)?,
         detail: row.get(4)?,
+        local_time: row.get(5)?,
     })
 }
 
@@ -143,11 +154,41 @@ impl HistoryStore {
         transaction.commit().map_err(sql_error)
     }
 
+    pub fn record_run(&self, path: &Path, snapshot: &RunSnapshot) -> io::Result<()> {
+        let outcome = &snapshot.outcome;
+        let detail = format!(
+            "{} · {} ms{}",
+            outcome.message,
+            outcome.elapsed_ms,
+            outcome
+                .code
+                .map(|code| format!(" · exit {code}"))
+                .unwrap_or_default()
+        );
+        self.record(
+            path,
+            "Run",
+            &detail,
+            Some(&serde_json::to_string(snapshot)?),
+        )
+    }
+
+    pub fn load_run(&self, id: i64) -> io::Result<(HistoryItem, Option<RunSnapshot>)> {
+        let (event, json) = self.load(id)?;
+        if event.kind != "Run" {
+            return Err(io::Error::other("The selected entry is not a run"));
+        }
+        let snapshot = json.as_deref().map(serde_json::from_str).transpose()?;
+        Ok((event, snapshot))
+    }
+
     pub fn entries(&self, root: &Path) -> io::Result<Vec<HistoryItem>> {
         let db = self.connect()?;
         let mut select = db
             .prepare(
-                "SELECT id, timestamp, path, kind, detail FROM history
+                "SELECT id, timestamp, path, kind, detail,
+                        COALESCE(datetime(timestamp, 'unixepoch', 'localtime'), '')
+                 FROM history
              ORDER BY timestamp DESC, id DESC",
             )
             .map_err(sql_error)?;
@@ -186,9 +227,11 @@ impl HistoryStore {
     pub fn load(&self, id: i64) -> io::Result<(HistoryItem, Option<String>)> {
         self.connect()?
             .query_row(
-                "SELECT id, timestamp, path, kind, detail, snapshot FROM history WHERE id = ?1",
+                "SELECT id, timestamp, path, kind, detail,
+                        COALESCE(datetime(timestamp, 'unixepoch', 'localtime'), ''), snapshot
+                 FROM history WHERE id = ?1",
                 [id],
-                |row| Ok((item(row)?, row.get(5)?)),
+                |row| Ok((item(row)?, row.get(6)?)),
             )
             .map_err(sql_error)
     }

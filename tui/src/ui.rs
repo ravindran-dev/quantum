@@ -299,7 +299,7 @@ fn active_navigation(app: &App) -> Option<usize> {
         match overlay.dialog {
             Dialog::QuickOpen | Dialog::Search => return Some(1),
             Dialog::Recent => return Some(2),
-            Dialog::History => return Some(3),
+            Dialog::History | Dialog::RunHistory => return Some(3),
             Dialog::Settings => return Some(5),
             _ => {}
         }
@@ -874,6 +874,7 @@ fn console(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
         ),
         divider(d),
         line_box(outcome, d.secondary),
+        line_box("  F11 Run History", d.muted),
     ]);
     f.render_widget(Paragraph::new(tabs_line).style(d.panel()), tabs);
     app.hits.console_tabs = tabs;
@@ -2011,7 +2012,13 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
         ),
         Dialog::History => (
             "Local History",
-            "Filter runs and saved versions",
+            "Filter file activity and saved versions",
+            String::new(),
+            true,
+        ),
+        Dialog::RunHistory => (
+            "Run History",
+            "Filter by file, date, or status",
             String::new(),
             true,
         ),
@@ -2139,6 +2146,7 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
                     | Dialog::MoveCases
                     | Dialog::Recent
                     | Dialog::History
+                    | Dialog::RunHistory
                     | Dialog::AiPrompts
                     | Dialog::ImportCases { .. }
             ) {
@@ -2196,6 +2204,8 @@ fn overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
             " Enter Confirm  ·  Esc Cancel"
         } else if matches!(p.dialog, Dialog::ImportCases { .. }) {
             " Paste a file path  ·  ↑/↓ Select  ·  Enter Review  ·  Esc Close"
+        } else if matches!(p.dialog, Dialog::RunHistory) {
+            " ↑/↓ Select  ·  Enter Restore  ·  Esc Close"
         } else {
             " Ctrl+J/K Navigate  ·  Enter Select  ·  Esc Close"
         })

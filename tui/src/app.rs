@@ -3,6 +3,7 @@ use crate::{
     completion::{self, Completion},
     diagnostics::ErrorLines,
     editor::{Document, Language, Position, SaveSnapshot, TAB_SIZE},
+    history::RunSnapshot,
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
     test_cases::{CaseAction, Detail, Panel as Cases, TestCase},
     text_input::TextInput,
@@ -52,6 +53,7 @@ pub enum Dialog {
     Search,
     Recent,
     History,
+    RunHistory,
     Settings,
     AiPrompts,
     AiReview(Proposal),
@@ -99,6 +101,7 @@ pub enum CommandId {
     Search,
     Recent,
     History,
+    RunHistory,
     Settings,
     Explorer,
     FileActions,
@@ -148,6 +151,11 @@ pub const COMMANDS: &[Action] = &[
         label: "Local history",
         keys: "",
         kind: CommandId::History,
+    },
+    Action {
+        label: "Run History",
+        keys: "F11",
+        kind: CommandId::RunHistory,
     },
     Action {
         label: "Settings",
@@ -348,8 +356,7 @@ pub struct App {
     pub neovim: Option<(PathBuf, Position)>,
     job: Option<Job>,
     ai_job: Option<Job>,
-    run_path: Option<PathBuf>,
-    run_revision: Option<u64>,
+    active_run: Option<ActiveRun>,
     test_revision: Option<u64>,
     syntax_check: Option<SyntaxCheck>,
     run_done: Option<Instant>,
@@ -363,6 +370,7 @@ pub enum PopupAction {
     MoveCases(PathBuf),
     ImportCases(PathBuf),
     History(i64),
+    RestoreRun(i64),
     Settings(usize),
     File(usize),
     AiPrompt(usize),
@@ -387,6 +395,13 @@ struct SyntaxCheck {
     revision: u64,
     due: Instant,
     job: Option<Job<ErrorLines>>,
+}
+struct ActiveRun {
+    path: PathBuf,
+    revision: u64,
+    input: String,
+    output: String,
+    diagnostics: String,
 }
 impl Drop for SearchJob {
     fn drop(&mut self) {
@@ -438,8 +453,7 @@ impl App {
             neovim: None,
             job: None,
             ai_job: None,
-            run_path: None,
-            run_revision: None,
+            active_run: None,
             test_revision: None,
             syntax_check: None,
             run_done: None,
@@ -618,6 +632,16 @@ impl App {
             match update {
                 Update::Phase(phase) => self.phase = phase,
                 Update::Output(error, text) => {
+                    if let Some(run) = &mut self.active_run {
+                        append(
+                            if error {
+                                &mut run.diagnostics
+                            } else {
+                                &mut run.output
+                            },
+                            &text,
+                        );
+                    }
                     if error {
                         append(&mut self.console.diagnostics, &text);
                     } else {
@@ -625,33 +649,27 @@ impl App {
                     }
                 }
                 Update::Diagnostics(lines) => {
-                    if let Some(revision) = self.run_revision.take() {
+                    if let Some(revision) = self.active_run.as_ref().map(|run| run.revision) {
                         self.set_error_lines(revision, lines);
                     }
                 }
                 Update::Finished(result) => {
-                    self.run_revision = None;
                     self.phase = match result.message.as_str() {
                         "Completed" => Phase::Completed,
                         "Stopped" => Phase::Stopped,
                         _ => Phase::Failed,
                     };
                     self.run_done = Some(Instant::now());
-                    if let Some(path) = self.run_path.take() {
-                        self.record_history(
-                            &path,
-                            "Run",
-                            &format!(
-                                "{} · {} ms{}",
-                                result.message,
-                                result.elapsed_ms,
-                                result
-                                    .code
-                                    .map(|c| format!(" · exit {c}"))
-                                    .unwrap_or_default()
-                            ),
-                            None,
-                        );
+                    if let Some(run) = self.active_run.take() {
+                        let snapshot = RunSnapshot {
+                            input: run.input,
+                            output: run.output,
+                            diagnostics: run.diagnostics,
+                            outcome: result.clone(),
+                        };
+                        if let Err(error) = self.ws.history.record_run(&run.path, &snapshot) {
+                            self.tell(format!("Could not save Run History. {error}"), true);
+                        }
                     }
                     if self.phase == Phase::Failed {
                         self.console.show_failure(&result);
@@ -940,7 +958,7 @@ impl App {
                 .filter(|c| matches_query(&c.label, &q))
                 .cloned()
                 .collect(),
-            Dialog::History => overlay
+            Dialog::History | Dialog::RunHistory => overlay
                 .results
                 .iter()
                 .filter(|c| matches_query(&c.label, &q) || matches_query(&c.right, &q))
@@ -1031,20 +1049,34 @@ impl App {
                 self.overlay(Dialog::Recent);
                 self.overlay.as_mut().unwrap().results = choices;
             }
-            History => match self.ws.history.entries(&self.ws.root) {
+            History | RunHistory => match self.ws.history.entries(&self.ws.root) {
                 Ok(entries) => {
+                    let runs = matches!(action, RunHistory);
                     let choices = entries
                         .into_iter()
+                        .filter(|event| (event.kind == "Run") == runs)
                         .map(|event| Choice {
-                            label: format!("{} · {}", event.kind, self.ws.path_label(&event.path)),
+                            label: format!(
+                                "{} · {}",
+                                if runs { &event.local_time } else { &event.kind },
+                                self.ws.path_label(&event.path)
+                            ),
                             right: event.detail,
-                            action: PopupAction::History(event.id),
+                            action: if runs {
+                                PopupAction::RestoreRun(event.id)
+                            } else {
+                                PopupAction::History(event.id)
+                            },
                         })
                         .collect();
-                    self.overlay(Dialog::History);
+                    self.overlay(if runs {
+                        Dialog::RunHistory
+                    } else {
+                        Dialog::History
+                    });
                     self.overlay.as_mut().unwrap().results = choices;
                 }
-                Err(error) => self.tell(format!("Could not open Local History. {error}"), true),
+                Err(error) => self.tell(format!("Could not open history. {error}"), true),
             },
             Settings => self.overlay(Dialog::Settings),
             Explorer => {
@@ -1322,9 +1354,13 @@ impl App {
             input: self.console.input.text().to_owned(),
             language: doc.language(),
         };
-        let revision = doc.revision;
-        self.run_path = Some(request.path.clone());
-        self.run_revision = Some(revision);
+        self.active_run = Some(ActiveRun {
+            path: request.path.clone(),
+            revision: doc.revision,
+            input: request.input.clone(),
+            output: String::new(),
+            diagnostics: String::new(),
+        });
         self.job = Some(jobs::run(request));
         self.phase = Phase::Running;
         self.run_done = None;
@@ -1335,6 +1371,47 @@ impl App {
         self.console.diagnostics.clear();
         self.console.scroll = 0;
         self.console.outcome = None;
+    }
+
+    fn restore_run(&mut self, id: i64) {
+        if self.job.is_some() || self.cases.running() {
+            self.tell(
+                "Wait for the current run to finish before restoring a run",
+                true,
+            );
+            return;
+        }
+        match self.ws.history.load_run(id) {
+            Ok((event, Some(snapshot))) => {
+                if event.path.is_file() {
+                    let _ = self.opened(&event.path);
+                }
+                self.cases.open = false;
+                self.console.open = true;
+                self.console.input.clear();
+                self.console.input.insert(&snapshot.input);
+                self.console.output = snapshot.output;
+                self.console.diagnostics = snapshot.diagnostics;
+                if snapshot.outcome.message == "Failed" {
+                    self.console.show_failure(&snapshot.outcome);
+                }
+                self.console.outcome = Some(snapshot.outcome);
+                self.console.errors = false;
+                self.console.scroll = 0;
+                self.focus = Focus::Output;
+                self.tell(
+                    format!("Restored run for {}", self.ws.path_label(&event.path)),
+                    false,
+                );
+            }
+            Ok((event, None)) => self.overlay(Dialog::Message(format!(
+                "{}\n{} · {}\nThis run only has a saved status.",
+                self.ws.path_label(&event.path),
+                event.local_time,
+                event.detail
+            ))),
+            Err(error) => self.tell(format!("Could not restore the run. {error}"), true),
+        }
     }
     fn send_ai(&mut self, question: String, mode: ChatMode) -> bool {
         if self.ai_busy() {
@@ -1826,6 +1903,7 @@ impl App {
                 8 => self.dispatch(CommandId::Ai),
                 9 => self.dispatch(CommandId::Refresh),
                 10 => self.dispatch(CommandId::TestCases),
+                11 => self.dispatch(CommandId::RunHistory),
                 _ => {}
             }
             return;
@@ -2137,8 +2215,8 @@ impl App {
                             remap_path(recent, &path, &new);
                         }
                         let history = self.ws.history.rename(&path, &new);
-                        if let Some(running) = &mut self.run_path {
-                            remap_path(running, &path, &new);
+                        if let Some(running) = &mut self.active_run {
+                            remap_path(&mut running.path, &path, &new);
                         }
                         if let Some(edit) = &mut self.ai.saved_edit {
                             remap_path(&mut edit.path, &path, &new);
@@ -2217,6 +2295,7 @@ impl App {
                             Err(error) => self
                                 .tell(format!("Could not read the history entry. {error}"), true),
                         },
+                        PopupAction::RestoreRun(id) => self.restore_run(id),
                         PopupAction::Settings(i) => {
                             if i == 0 {
                                 self.ws.state.ascii = !self.ws.state.ascii;

@@ -12,7 +12,7 @@ Open **QuantumIDE TUI** from the app menu, or right-click a source file and choo
 
 From a terminal, run `~/.local/bin/quantumide ~/workspace` to open a folder or pass a filename to open it directly. Use `quantumide` if `~/.local/bin` is on your `PATH`.
 
-The native Linux terminal client works on a local directory. It remembers open tabs, the active file, and cursor positions for each workspace. It saves opens, file versions, runs, and test suite results as they happen in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Local History (**Alt+4**) lists the records from all sessions for files in the current workspace. Each save records the previous version. Select a version in Local History to load it into an editor buffer, then review it and save it to disk with **Ctrl+S**.
+The native Linux terminal client works on a local directory. It remembers open tabs, the active file, and cursor positions for each workspace. It saves opens, file versions, runs, and test suite results as they happen in `$XDG_STATE_HOME/quantumide-tui` (default `~/.local/state/quantumide-tui`). Local History (**Alt+4**) lists file activity and test suite summaries from all sessions in the current workspace. Each save records the previous version. Select a version in Local History to load it into an editor buffer, then review it and save it to disk with **Ctrl+S**.
 
 ### Install from source with a desktop launcher
 
@@ -70,6 +70,8 @@ After two identifier characters, QuantumIDE suggests names from open buffers and
 The runner uses Linux `g++` (or `CXX`), Python 3, Java JDK, and Node.js 22.15 or later. It executes the current buffer with the workspace as its working directory. This is a local IDE runner with your user permissions. Run code you trust. STDIN is submitted as a complete input buffer when execution begins. Output is streamed and cancellation stops the process group.
 
 QuantumIDE checks the active C++, Python, Java, or JavaScript buffer after a short pause in typing, including unsaved changes. Error lines have a red highlight and a `!` in the gutter. Runs and test cases also mark errors that report a location in the source file. Press **F7** to see the diagnostic text for a run.
+
+Open **Run History** with **F11** to find past **F5** runs from any session in the workspace. Select an entry and press **Enter** to restore the submitted STDIN, displayed STDOUT, diagnostics, and exit status to the console. Use **F7** to switch to the restored diagnostics. Runs saved by older versions show their status and elapsed time.
 
 Open **Test Cases** with **F10** and press **n** to add a named case. Tab through the name, multiline STDIN, and multiline expected output. **Ctrl+S** saves the case and its source-file assignment in local IDE state across launches. The Source bar shows the active file and follows tab changes after any current run finishes. Use **e** to edit, **d** to duplicate, and **x** to remove a case.
 

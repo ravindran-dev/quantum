@@ -705,6 +705,74 @@ fn wait_for_run(app: &mut App) {
 }
 
 #[test]
+fn run_history_restores_the_submitted_input_and_result_in_a_new_session() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let state = temp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("main.py");
+    fs::write(
+        &file,
+        concat!(
+            "import sys\n",
+            "text = sys.stdin.read()\n",
+            "sys.stdout.write(text)\n",
+            "print('stderr for ' + text.splitlines()[0], file=sys.stderr)\n",
+            "sys.exit(3 if text.startswith('second') else 0)\n",
+        ),
+    )
+    .unwrap();
+    let workspace = || Workspace::with_state_dir(root.clone(), &state).unwrap();
+    let mut app = App::new(workspace());
+    app.open(&file);
+    let first = "first\n\n42\n";
+    let second = "second\ninput\n";
+    app.console.input.insert(first);
+    key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+    app.console.input.clear();
+    app.console.input.insert(second);
+    wait_for_run(&mut app);
+    key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+    wait_for_run(&mut app);
+    drop(app);
+
+    let mut reopened = App::new(workspace());
+    key(&mut reopened, KeyCode::Char('4'), KeyModifiers::ALT);
+    assert!(reopened
+        .choices()
+        .iter()
+        .all(|choice| !choice.label.starts_with("Run")));
+    key(&mut reopened, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut reopened, KeyCode::F(11), KeyModifiers::NONE);
+    assert_eq!(reopened.choices().len(), 2);
+    key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(reopened.doc().unwrap().path, file);
+    assert_eq!(reopened.console.input.text(), second);
+    assert_eq!(reopened.console.output, second);
+    assert_eq!(reopened.console.outcome.as_ref().unwrap().code, Some(3));
+    assert!(!reopened.console.errors);
+    key(&mut reopened, KeyCode::F(7), KeyModifiers::NONE);
+    assert!(reopened.console.errors);
+    assert_eq!(reopened.console.diagnostics, "stderr for second\n");
+
+    key(&mut reopened, KeyCode::F(11), KeyModifiers::NONE);
+    reopened.paste("Completed");
+    assert_eq!(reopened.choices().len(), 1);
+    key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(reopened.console.input.text(), first);
+    assert_eq!(reopened.console.output, first);
+    assert_eq!(reopened.console.diagnostics, "stderr for first\n");
+    assert_eq!(reopened.console.outcome.as_ref().unwrap().code, Some(0));
+}
+
+#[test]
 fn live_checks_mark_the_unsaved_buffer_without_running_it() {
     if std::process::Command::new("python3")
         .arg("--version")
