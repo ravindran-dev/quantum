@@ -1,10 +1,12 @@
 use crate::{
     ai::{standalone_edit_json, ChatMode, Reply, Turn},
     app::{clean, App, Confirm, Dialog, Focus, Hitboxes, Mode, NAV},
+    complexity::ComplexitySource,
     design::Design,
     editor::{cells, filename, glyph_width, Language, Position, TAB_SIZE},
     jobs::Phase,
     logo,
+    search,
     test_cases::{CaseAction, Detail, RunMode, Verdict},
     text_input::TextInput,
 };
@@ -126,6 +128,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
         Some(Dialog::ReviewCaseImport(_))
     ) {
         case_import_review(f, all, app, &d);
+    } else if matches!(
+        app.overlay.as_ref().map(|p| &p.dialog),
+        Some(Dialog::Search)
+    ) {
+        search_overlay(f, all, app, &d);
     } else if app.overlay.is_some() {
         overlay(f, all, app, &d);
     } else if app.cases.editor.is_some() {
@@ -1426,6 +1433,23 @@ fn status_bar(f: &mut Frame, r: Rect, app: &App, d: &Design) {
             divider(d),
             line_box(save, if doc.dirty { d.warning } else { d.accent }),
         ]);
+        if r.width >= 105 {
+            if let Some(comp) = app.complexity.as_ref().filter(|c| c.path == doc.path) {
+                let stale = comp.revision != doc.revision;
+                let suffix = if stale { "*" } else { "" };
+                let color = if stale {
+                    d.muted
+                } else if comp.source == ComplexitySource::Gemini {
+                    d.accent
+                } else {
+                    d.secondary
+                };
+                text.extend([
+                    divider(d),
+                    line_box(clip(&format!("{}{}", comp.badge(), suffix), 30), color),
+                ]);
+            }
+        }
     } else {
         text.extend([divider(d), line_box("Ctrl+P  Quick Open", d.secondary)]);
     }
@@ -1505,15 +1529,29 @@ fn ai_panel(f: &mut Frame, r: Rect, app: &mut App, d: &Design) {
     );
     app.hits.ai_edit = Rect::new(context.x, context.y, mode.len() as u16, 1);
     let import = " Import Test Cases ";
-    let shortcut = " Alt+I ";
-    let width = tools.width.min((import.len() + shortcut.len()) as u16);
-    app.hits.ai_import = Rect::new(tools.x, tools.y, width, tools.height);
+    let import_key = " Alt+I ";
+    let import_width = (import.len() + import_key.len()) as u16;
+    app.hits.ai_import = Rect::new(tools.x, tools.y, tools.width.min(import_width), tools.height);
+    let mut tool_spans = vec![
+        Span::styled(import, d.active()),
+        line_box(import_key, d.secondary),
+    ];
+    let bigo = " Big-O ";
+    let bigo_key = " F12 ";
+    let gap = 2u16;
+    let bigo_width = (bigo.len() + bigo_key.len()) as u16;
+    if tools.width >= import_width + gap + bigo_width {
+        app.hits.ai_bigo = Rect::new(tools.x + import_width + gap, tools.y, bigo_width, tools.height);
+        tool_spans.extend([
+            line_box("  ", d.muted),
+            Span::styled(bigo, d.active()),
+            line_box(bigo_key, d.secondary),
+        ]);
+    } else {
+        app.hits.ai_bigo = Rect::default();
+    }
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(import, d.active()),
-            line_box(shortcut, d.secondary),
-        ]))
-        .style(d.panel()),
+        Paragraph::new(Line::from(tool_spans)).style(d.panel()),
         tools,
     );
 
@@ -2235,6 +2273,254 @@ fn clip(text: &str, width: usize) -> String {
         current += cells;
     }
     result
+}
+
+fn highlight_terms(
+    text: &str,
+    terms: &[String],
+    case_sensitive: bool,
+    base: Style,
+    match_style: Style,
+) -> Vec<Span<'static>> {
+    if terms.is_empty() || text.is_empty() {
+        return vec![Span::styled(text.to_owned(), base)];
+    }
+    let hay = if case_sensitive {
+        text.to_owned()
+    } else {
+        text.to_lowercase()
+    };
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        let mut from = 0usize;
+        while let Some(pos) = hay[from..].find(term.as_str()) {
+            let start = from + pos;
+            let end = start + term.len();
+            ranges.push((start, end));
+            from = end;
+        }
+    }
+    if ranges.is_empty() {
+        return vec![Span::styled(text.to_owned(), base)];
+    }
+    ranges.sort_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let hay_len = hay.len();
+    for (s, e) in merged {
+        let s = s.min(hay_len);
+        let e = e.min(hay_len);
+        if s > cursor && s <= text.len() && text.is_char_boundary(cursor) && text.is_char_boundary(s) {
+            spans.push(Span::styled(text[cursor..s].to_owned(), base));
+        }
+        if e > s && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e) {
+            spans.push(Span::styled(text[s..e].to_owned(), match_style));
+        }
+        cursor = e;
+    }
+    if cursor < text.len() && text.is_char_boundary(cursor) {
+        spans.push(Span::styled(text[cursor..].to_owned(), base));
+    }
+    if spans.is_empty() {
+        vec![Span::styled(text.to_owned(), base)]
+    } else {
+        spans
+    }
+}
+
+fn search_overlay(f: &mut Frame, area: Rect, app: &App, d: &Design) {
+    let Some(p) = app.overlay.as_ref() else {
+        return;
+    };
+    let hits = &p.search_hits;
+    let case_sensitive = search::is_smart_case_sensitive(p.query.trim());
+    let terms = search::split_terms(p.query.trim(), case_sensitive);
+    let width = 108.min(area.width.saturating_sub(4)).max(50);
+    let height = 26.min(area.height.saturating_sub(2)).max(14);
+    let rect = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let count_label = if p.query.trim().is_empty() {
+        String::new()
+    } else if app.searching() {
+        " Searching… ".to_owned()
+    } else if hits.len() == search::MAX_HITS {
+        format!(" {}+ matches ", hits.len())
+    } else {
+        format!(" {} match{} ", hits.len(), if hits.len() == 1 { "" } else { "es" })
+    };
+    let block = d
+        .block(Borders::ALL, true)
+        .title(Span::styled(" Find in All Files ", d.active()))
+        .title_bottom(Line::from(Span::styled(count_label, Style::default().fg(d.secondary))))
+        .style(Style::default().fg(d.text).bg(d.raised));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let [query_area, list_area, preview_area, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(4),
+        Constraint::Length(5),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    // Query input bar with smart-case indicator
+    let case_badge = if case_sensitive { " [Aa] " } else { " [aa] " };
+    let query_max = query_area.width.saturating_sub(4 + case_badge.len() as u16) as usize;
+    let visible = clip(&p.query, query_max);
+    let pad = query_area
+        .width
+        .saturating_sub(3 + UnicodeWidthStr::width(visible.as_str()) as u16 + case_badge.len() as u16)
+        as usize;
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            line_box(d.glyph(" \u{f002} ", " > "), d.accent),
+            if visible.is_empty() {
+                line_box(clip("Find any line across all files & open buffers", query_max), d.muted)
+            } else {
+                line_box(visible.clone(), d.text)
+            },
+            Span::raw(" ".repeat(pad)),
+            Span::styled(
+                case_badge,
+                Style::default().fg(if case_sensitive { d.accent } else { d.muted }),
+            ),
+        ]))
+        .block(d.block(Borders::BOTTOM, false)),
+        query_area,
+    );
+    f.set_cursor_position((
+        query_area.x + 3 + UnicodeWidthStr::width(visible.as_str()) as u16,
+        query_area.y,
+    ));
+
+    // Results list
+    let list_height = list_area.height as usize;
+    let start = p.selected.saturating_add(1).saturating_sub(list_height);
+    if hits.is_empty() {
+        let msg = if p.query.trim().is_empty() {
+            "  Type words to search every line in every file (space-separated for multi-term, unsaved buffers included)."
+        } else if app.searching() {
+            "  Searching all files…"
+        } else {
+            "  No matching lines or filenames."
+        };
+        f.render_widget(
+            Paragraph::new(msg)
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(d.secondary).bg(d.raised)),
+            list_area,
+        );
+    } else {
+        for (i, hit) in hits.iter().enumerate().skip(start).take(list_height) {
+            let r = Rect::new(list_area.x, list_area.y + (i - start) as u16, list_area.width, 1);
+            let selected = i == p.selected;
+            let row_bg = if selected { d.selection } else { d.raised };
+            let loc = match hit.row {
+                Some(row) => format!("{}:{}", hit.label, row + 1),
+                None => format!("{}  (file)", hit.label),
+            };
+            let loc_cap = (list_area.width as usize / 2).clamp(18, 42);
+            let loc_clipped = clip(&loc, loc_cap);
+            let loc_w = UnicodeWidthStr::width(loc_clipped.as_str());
+            let mut spans = vec![
+                Span::styled(
+                    if selected { d.glyph("› ", "> ") } else { "  " },
+                    Style::default().fg(d.accent).bg(row_bg),
+                ),
+                Span::styled(
+                    loc_clipped,
+                    Style::default()
+                        .fg(if selected { d.text } else { d.accent })
+                        .bg(row_bg)
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+            ];
+            if hit.row.is_some() {
+                let snippet_max = list_area.width.saturating_sub(loc_w as u16 + 5) as usize;
+                let snippet = clip(hit.line_text.trim(), snippet_max);
+                let base = Style::default()
+                    .fg(if selected { d.text } else { d.secondary })
+                    .bg(row_bg);
+                let hi = Style::default()
+                    .fg(d.on_accent)
+                    .bg(d.accent)
+                    .add_modifier(Modifier::BOLD);
+                spans.push(Span::styled("  ", base));
+                spans.extend(highlight_terms(&snippet, &terms, case_sensitive, base, hi));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(row_bg)), r);
+        }
+    }
+
+    // Surrounding line context preview for the selected hit
+    let preview_block = d
+        .block(Borders::TOP, false)
+        .title(Span::styled(" Preview ", Style::default().fg(d.secondary)));
+    let preview_inner = preview_block.inner(preview_area);
+    f.render_widget(preview_block, preview_area);
+    if let Some(hit) = hits.get(p.selected) {
+        if let Some(row) = hit.row {
+            let max_w = preview_inner.width.saturating_sub(8) as usize;
+            let muted = Style::default().fg(d.muted).bg(d.raised);
+            let active_base = Style::default().fg(d.text).bg(d.selection);
+            let active_hi = Style::default()
+                .fg(d.on_accent)
+                .bg(d.accent)
+                .add_modifier(Modifier::BOLD);
+            let mut lines = Vec::new();
+            if row > 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{:>5} │ ", row), muted),
+                    Span::styled(clip(&hit.context_before, max_w), muted),
+                ]));
+            }
+            let mut match_line = vec![Span::styled(
+                format!("{:>5} │ ", row + 1),
+                Style::default().fg(d.accent).bg(d.selection).add_modifier(Modifier::BOLD),
+            )];
+            let clipped_main = clip(&hit.line_text, max_w);
+            match_line.extend(highlight_terms(&clipped_main, &terms, case_sensitive, active_base, active_hi));
+            lines.push(Line::from(match_line));
+            if !hit.context_after.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{:>5} │ ", row + 2), muted),
+                    Span::styled(clip(&hit.context_after, max_w), muted),
+                ]));
+            }
+            f.render_widget(Paragraph::new(lines).style(Style::default().bg(d.raised)), preview_inner);
+        } else {
+            f.render_widget(
+                Paragraph::new(format!("  {}  (filename match)", hit.label))
+                    .style(Style::default().fg(d.secondary).bg(d.raised)),
+                preview_inner,
+            );
+        }
+    }
+
+    f.render_widget(
+        Paragraph::new(" ↑/↓ or Ctrl+J/K Move  ·  Enter Jump to line:col  ·  Esc Close")
+            .style(Style::default().fg(d.secondary).bg(d.panel)),
+        footer,
+    );
 }
 fn wrapped(text: &str, width: u16) -> Vec<String> {
     let width = width.max(1) as usize;

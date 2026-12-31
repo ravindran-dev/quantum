@@ -96,3 +96,79 @@ test('a configured backend receives the same structured edit request', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), editReply);
 });
+
+test('complexity mode uses compact JSON schema and zero thinking budget', () => {
+  const reply = {
+    check: 'Single sort call over nums; in-place.',
+    time_output_sensitive: 'O(|nums| log |nums|)',
+    time_worst_case: 'O(|nums| log |nums|)',
+    time_worst_case_simplified: '',
+    space: 'O(1)',
+    space_worst_case: 'O(1)',
+    vars: '|nums|=length of nums',
+    why: 'Sorts nums in place.',
+  };
+  const payload = JSON.stringify({ candidates: [{
+    content: { parts: [{ text: JSON.stringify(reply) }] }, finishReason: 'STOP',
+  }] });
+  const result = runAI(`
+    const assert = require('node:assert/strict');
+    globalThis.fetch = async (_url, request) => {
+      const body = JSON.parse(request.body);
+      assert.equal(body.generationConfig.responseMimeType, 'application/json');
+      assert.equal(body.generationConfig.maxOutputTokens, 700);
+      assert.equal(body.generationConfig.temperature, 0);
+      assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+      assert.deepEqual(
+        body.generationConfig.responseJsonSchema.required,
+        [
+          'check',
+          'time_output_sensitive',
+          'time_worst_case',
+          'time_worst_case_simplified',
+          'space',
+          'space_worst_case',
+          'vars',
+          'why',
+        ],
+      );
+      return new Response('data: ' + ${JSON.stringify(payload)} + '\\n\\n');
+    };
+  `, '', {
+    messages: [{ role: 'user', text: 'Analyze time and space complexity.' }],
+    filename: 'main.cpp', language: 'cpp', code: 'sort(nums.begin(), nums.end());', complexity: true, edit: false, auto: false,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), reply);
+});
+
+test('complexity mode retries without thinkingConfig on HTTP 400', () => {
+  const reply = {
+    time_output_sensitive: 'O(n)',
+    time_worst_case: 'O(n)',
+    space: 'O(1)',
+    vars: 'n=limit',
+    why: 'Single loop up to n.',
+  };
+  const payload = JSON.stringify({ candidates: [{
+    content: { parts: [{ text: JSON.stringify(reply) }] }, finishReason: 'STOP',
+  }] });
+  const result = runAI(`
+    const assert = require('node:assert/strict');
+    let calls = 0;
+    globalThis.fetch = async (_url, request) => {
+      const body = JSON.parse(request.body);
+      if (++calls === 1) {
+        assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+        return new Response('unsupported thinkingConfig', { status: 400 });
+      }
+      assert.equal(body.generationConfig.thinkingConfig, undefined);
+      return new Response('data: ' + ${JSON.stringify(payload)} + '\\n\\n');
+    };
+  `, '', {
+    messages: [{ role: 'user', text: 'Analyze time and space complexity.' }],
+    filename: 'main.py', language: 'python', code: 'for i in range(n): pass', complexity: true, edit: false, auto: false,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), reply);
+});

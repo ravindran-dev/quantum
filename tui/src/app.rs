@@ -1,11 +1,13 @@
 use crate::{
     ai::{Chat, ChatMode, EditReply, Message, Proposal, Reply, Turn, PROMPTS},
     completion::{self, Completion},
+    complexity::{self, ComplexityResult},
     design::DmonTheme,
     diagnostics::ErrorLines,
     editor::{Document, Language, Position, SaveSnapshot, TAB_SIZE},
     history::RunSnapshot,
     jobs::{self, Job, Outcome, Phase, RunRequest, Update},
+    search::{self, SearchHit},
     test_cases::{CaseAction, Detail, Panel as Cases, TestCase},
     text_input::TextInput,
     workspace::{Session, SessionTab, Workspace},
@@ -235,7 +237,7 @@ pub const COMMANDS: &[Action] = &[
     },
     Action {
         label: "Analyze Big-O complexity",
-        keys: "",
+        keys: "F12",
         kind: CommandId::BigO,
     },
     Action {
@@ -272,6 +274,7 @@ pub struct Hitboxes {
     pub ai_edit: Rect,
     pub ai_prompt: Rect,
     pub ai_import: Rect,
+    pub ai_bigo: Rect,
     pub ai_review: Rect,
     pub console_tabs: Rect,
     pub case_panel: Rect,
@@ -288,6 +291,7 @@ pub struct Overlay {
     pub query: String,
     pub selected: usize,
     results: Vec<Choice>,
+    pub search_hits: Vec<SearchHit>,
     search_due: Option<Instant>,
 }
 pub struct Console {
@@ -342,6 +346,7 @@ pub struct App {
     pub console: Console,
     pub cases: Cases,
     pub ai: Chat,
+    pub complexity: Option<ComplexityResult>,
     pub phase: Phase,
     pub frame: usize,
     pub notice: Option<(String, bool, Instant)>,
@@ -358,6 +363,7 @@ pub struct App {
     pub neovim: Option<(PathBuf, Position)>,
     job: Option<Job>,
     ai_job: Option<Job>,
+    complexity_pending: Option<(PathBuf, u64, String, Language)>,
     active_run: Option<ActiveRun>,
     test_revision: Option<u64>,
     syntax_check: Option<SyntaxCheck>,
@@ -369,6 +375,7 @@ pub struct App {
 pub enum PopupAction {
     Command(CommandId),
     Open(PathBuf, Option<usize>),
+    OpenAt(PathBuf, usize, usize),
     MoveCases(PathBuf),
     ImportCases(PathBuf),
     History(i64),
@@ -390,7 +397,7 @@ struct SaveTask {
     from_ai: bool,
 }
 struct SearchJob {
-    output: Receiver<Vec<Choice>>,
+    output: Receiver<Vec<SearchHit>>,
     stop: Arc<AtomicBool>,
 }
 struct SyntaxCheck {
@@ -440,6 +447,7 @@ impl App {
                 draft: TextInput::with_limit(16 * 1024),
                 ..Chat::default()
             },
+            complexity: None,
             phase: Phase::Ready,
             frame: 0,
             notice: None,
@@ -456,6 +464,7 @@ impl App {
             neovim: None,
             job: None,
             ai_job: None,
+            complexity_pending: None,
             active_run: None,
             test_revision: None,
             syntax_check: None,
@@ -588,6 +597,7 @@ impl App {
             query: String::new(),
             selected: 0,
             results: vec![],
+            search_hits: vec![],
             search_due: None,
         });
     }
@@ -713,7 +723,40 @@ impl App {
                         "Stopped" => Reply::Stopped,
                         _ => Reply::Failed,
                     };
-                    if turn.reply == Reply::Complete {
+                    if let Some((path, revision, code, language)) = self.complexity_pending.take() {
+                        if turn.reply != Reply::Stopped {
+                            let parsed = (turn.reply == Reply::Complete)
+                                .then(|| ComplexityResult::parse_gemini(path.clone(), revision, &turn.answer))
+                                .transpose();
+                            match parsed {
+                                Ok(Some(result)) => {
+                                    turn.answer = result.format_reply();
+                                    turn.notice.clear();
+                                    self.complexity = Some(result);
+                                }
+                                _ => {
+                                    let fallback = complexity::analyze_rule_based(
+                                        path,
+                                        revision,
+                                        &code,
+                                        language,
+                                    );
+                                    let reason = turn.notice.trim().replace('\n', " ");
+                                    let note = if reason.is_empty() {
+                                        "Used local rule-based estimate (Gemini unavailable)."
+                                            .to_owned()
+                                    } else {
+                                        let short: String = reason.chars().take(120).collect();
+                                        format!("Rule-based fallback ({short})")
+                                    };
+                                    turn.answer = fallback.format_reply();
+                                    turn.notice = note;
+                                    turn.reply = Reply::Complete;
+                                    self.complexity = Some(fallback);
+                                }
+                            }
+                        }
+                    } else if turn.reply == Reply::Complete {
                         if let Some((path, original)) = self.ai.context.take() {
                             match EditReply::parse(path, original, &turn.answer, turn.mode) {
                                 Ok(Some(reply)) => {
@@ -819,65 +862,56 @@ impl App {
             self.search = None;
             return;
         };
-        if let Some(results) = self
+        if let Some(hits) = self
             .search
             .as_ref()
             .and_then(|job| job.output.try_recv().ok())
         {
-            overlay.results = results;
+            overlay.results = hits
+                .iter()
+                .map(|hit| Choice {
+                    label: hit.label.clone(),
+                    right: hit.right_label(),
+                    action: match hit.row {
+                        Some(row) => PopupAction::OpenAt(hit.path.clone(), row, hit.col),
+                        None => PopupAction::Open(hit.path.clone(), None),
+                    },
+                })
+                .collect();
+            overlay.search_hits = hits;
             self.search = None;
         }
         if !overlay
             .search_due
-            .is_some_and(|time| time.elapsed() > Duration::from_millis(140))
+            .is_some_and(|time| time.elapsed() > Duration::from_millis(100))
         {
             return;
         }
         overlay.search_due = None;
-        let query = overlay.query.trim().to_lowercase();
+        let query = overlay.query.trim().to_owned();
         if query.is_empty() {
             return;
         }
         let root = self.ws.root.clone();
         let paths = self.ws.index.clone();
+        let active_path = self.doc().map(|d| d.path.clone());
+        let open_buffers: std::collections::HashMap<PathBuf, String> = self
+            .docs
+            .iter()
+            .map(|d| (d.path.clone(), d.text()))
+            .collect();
         let (tx, output) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         std::thread::spawn(move || {
-            let mut hits = Vec::new();
-            for path in paths {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let label = path
-                    .strip_prefix(&root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned();
-                let name_match = matches_query(&label, &query);
-                let row = if name_match {
-                    None
-                } else {
-                    fs::metadata(&path)
-                        .ok()
-                        .filter(|meta| meta.is_file() && meta.len() < 128 * 1024)
-                        .and_then(|_| fs::read_to_string(&path).ok())
-                        .and_then(|s| {
-                            s.lines()
-                                .position(|line| line.to_lowercase().contains(&query))
-                        })
-                };
-                if name_match || row.is_some() {
-                    hits.push(Choice {
-                        label,
-                        right: row.map_or(String::new(), |i| format!("Line {}", i + 1)),
-                        action: PopupAction::Open(path, row),
-                    });
-                    if hits.len() == 120 {
-                        break;
-                    }
-                }
-            }
+            let hits = search::search_workspace(
+                &root,
+                &paths,
+                &open_buffers,
+                active_path.as_deref(),
+                &query,
+                &cancel,
+            );
             let _ = tx.send(hits);
         });
         self.search = Some(SearchJob { output, stop });
@@ -895,6 +929,7 @@ impl App {
             if matches!(p.dialog, Dialog::Search) {
                 self.search = None;
                 p.results.clear();
+                p.search_hits.clear();
                 p.search_due = (!p.query.trim().is_empty()).then(Instant::now);
             }
         }
@@ -1165,9 +1200,7 @@ impl App {
                 }
             }
             BigO => {
-                self.ai.open = true;
-                self.focus = Focus::Ai;
-                self.send_ai(PROMPTS[5].1.to_owned(), ChatMode::Ask);
+                self.analyze_complexity();
             }
             Refresh => {
                 self.ws.refresh();
@@ -1488,6 +1521,72 @@ impl App {
             self.ai.turns.remove(0);
         }
         self.ai.context = context;
+        self.ai.scroll = 0;
+        self.ai_job = Some(jobs::chat(self.ws.root.clone(), payload));
+        true
+    }
+    fn analyze_complexity(&mut self) -> bool {
+        if self.ai_busy() {
+            self.tell("Wait for the current AI request to finish", true);
+            return false;
+        }
+        let Some(doc) = self.doc() else {
+            self.tell("Open a file to analyze complexity", true);
+            return false;
+        };
+        let path = doc.path.clone();
+        let revision = doc.revision;
+        let language = doc.language();
+        let code = doc.text();
+        if code.len() > 500_000 {
+            self.tell("The active file exceeds the 500 KB AI context limit", true);
+            return false;
+        }
+        let file = self.ws.path_label(&path);
+        let compact = complexity::compact_code(&code, language);
+        self.ai.open = true;
+        self.focus = Focus::Ai;
+        if compact.is_empty() {
+            let result = complexity::analyze_rule_based(path, revision, &code, language);
+            self.ai.turns.push(Turn {
+                question: "Big-O complexity".into(),
+                file: Some(file),
+                mode: ChatMode::Ask,
+                answer: result.format_reply(),
+                notice: String::new(),
+                reply: Reply::Complete,
+                saved: false,
+            });
+            if self.ai.turns.len() > 24 {
+                self.ai.turns.remove(0);
+            }
+            self.complexity = Some(result);
+            self.ai.scroll = 0;
+            return true;
+        }
+        let payload = serde_json::json!({
+            "messages": [{ "role": "user", "text": "Analyze time and space complexity." }],
+            "code": compact,
+            "language": language.api(),
+            "filename": file,
+            "complexity": true,
+            "edit": false,
+            "auto": false,
+        });
+        self.ai.turns.push(Turn {
+            question: "Big-O complexity".into(),
+            file: Some(file),
+            mode: ChatMode::Ask,
+            answer: String::new(),
+            notice: String::new(),
+            reply: Reply::Waiting,
+            saved: false,
+        });
+        if self.ai.turns.len() > 24 {
+            self.ai.turns.remove(0);
+        }
+        self.complexity_pending = Some((path, revision, code, language));
+        self.ai.context = None;
         self.ai.scroll = 0;
         self.ai_job = Some(jobs::chat(self.ws.root.clone(), payload));
         true
@@ -1907,6 +2006,7 @@ impl App {
                 9 => self.dispatch(CommandId::Refresh),
                 10 => self.dispatch(CommandId::TestCases),
                 11 => self.dispatch(CommandId::RunHistory),
+                12 => self.dispatch(CommandId::BigO),
                 _ => {}
             }
             return;
@@ -2281,6 +2381,13 @@ impl App {
                                 self.doc_mut().unwrap().point(row, 0, false);
                             }
                         }
+                        PopupAction::OpenAt(p, row, col) => {
+                            if let Err(error) = self.opened(&p) {
+                                self.tell(error.to_string(), true);
+                            } else if let Some(doc) = self.doc_mut() {
+                                doc.point(row, col, false);
+                            }
+                        }
                         PopupAction::History(id) => match self.ws.history.load(id) {
                             Ok((event, Some(snapshot))) => {
                                 self.overlay(Dialog::Confirm(Confirm::Restore(
@@ -2310,14 +2417,18 @@ impl App {
                             self.overlay.as_mut().unwrap().selected = i;
                         }
                         PopupAction::AiPrompt(i) => {
-                            let (_, prompt, mode) = PROMPTS[i];
-                            self.ai.mode = mode;
-                            let mut text = String::new();
-                            if !self.ai.draft.text().is_empty() {
-                                text.push('\n');
+                            if i == 5 {
+                                self.analyze_complexity();
+                            } else {
+                                let (_, prompt, mode) = PROMPTS[i];
+                                self.ai.mode = mode;
+                                let mut text = String::new();
+                                if !self.ai.draft.text().is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(prompt);
+                                self.ai.draft.append(&text);
                             }
-                            text.push_str(prompt);
-                            self.ai.draft.append(&text);
                         }
                         PopupAction::File(i) => {
                             if let Dialog::FileActions(p) = dialog {
@@ -2537,6 +2648,10 @@ impl App {
                 self.focus = Focus::Ai;
                 if has(self.hits.ai_import) {
                     self.start_case_import();
+                    return;
+                }
+                if has(self.hits.ai_bigo) {
+                    self.analyze_complexity();
                     return;
                 }
                 if has(self.hits.ai_edit) {
